@@ -27,7 +27,6 @@ RUN cargo build --release --locked -j "$CARGO_BUILD_JOBS"
 
 # Python stage with Rust binary
 FROM ${ROUTER_RUNTIME_IMAGE}
-
 # Create app directory
 WORKDIR /app
 
