@@ -214,7 +214,22 @@ def run(args):
         ),
     ):
         result = request(label, {**body, **extra})
-        assert result["choices"][0]["message"].get("tool_calls"), result
+        message = result["choices"][0]["message"]
+        calls = message.get("tool_calls") or []
+        if label == "dynamic-auto":
+            # Official auto semantics permit either a tool call or a direct
+            # answer. Only required (including the mixed-tools case) mandates
+            # tool_calls: https://platform.kimi.ai/docs/guide/use-tool-choice
+            if calls:
+                assert all(call["function"]["name"] == "Calculator" for call in calls)
+                for call in calls:
+                    assert isinstance(
+                        json.loads(call["function"]["arguments"])["expr"], str
+                    )
+            else:
+                assert "8.33" in (message.get("content") or ""), result
+        else:
+            assert calls, result
     result = request("dynamic-none", {**body, "tool_choice": "none"})
     assert not result["choices"][0]["message"].get("tool_calls"), result
     if not args.generate_base:
