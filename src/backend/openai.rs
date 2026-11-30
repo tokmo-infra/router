@@ -101,6 +101,7 @@ pub fn final_response(
         choices: vec![ChatChoice {
             index: 0,
             message: ChatMessage::Assistant {
+                extra: Default::default(),
                 role: "assistant".to_string(),
                 content: Some(UserMessageContent::Text(text)),
                 name: None,

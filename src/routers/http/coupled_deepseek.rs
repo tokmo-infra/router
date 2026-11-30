@@ -32,7 +32,8 @@ impl CoupledDeepseek {
 // Text requests can use the typed fast path without a second copy of the prompt.
 pub(super) fn may_have_media(message: &ChatMessage) -> bool {
     let content = match message {
-        ChatMessage::User { content, .. } | ChatMessage::System { content, .. } => Some(content),
+        ChatMessage::User { content, .. } => Some(content),
+        ChatMessage::System { content, .. } => content.as_ref(),
         ChatMessage::Assistant { content, .. } => content.as_ref(),
         ChatMessage::Tool { content, .. } => return content.is_array() || content.is_object(),
         ChatMessage::Other(value) => return !value["content"].is_string(),

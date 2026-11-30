@@ -162,6 +162,7 @@ fn test_benchmark_request_creation() {
     let chat_req = ChatCompletionRequest {
         model: Some("test-model".to_string()),
         messages: vec![ChatMessage::User {
+            extra: Default::default(),
             role: "user".to_string(),
             content: UserMessageContent::Text("Test message".to_string()),
             name: None,

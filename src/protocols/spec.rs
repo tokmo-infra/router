@@ -64,15 +64,20 @@ use std::collections::HashMap;
 pub enum ChatMessage {
     System {
         role: String,
-        content: UserMessageContent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<UserMessageContent>,
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
     },
     User {
         role: String, // "user"
         content: UserMessageContent,
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
     },
     Assistant {
         role: String, // "assistant"
@@ -88,16 +93,22 @@ pub enum ChatMessage {
         /// below also accepts the deprecated `reasoning_content` alias.
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning: Option<String>,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
     },
     Tool {
         role: String, // "tool"
         content: Value,
         tool_call_id: String,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
     },
     Function {
         role: String, // "function"
         content: String,
         name: String,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
     },
     /// Unknown or model-specific message roles are preserved verbatim so the
     /// downstream inference backend can validate and interpret them.
@@ -123,6 +134,16 @@ impl<'de> Deserialize<'de> for ChatMessage {
                 .map_err(|err| D::Error::custom(format!("invalid {role} message content: {err}")))
         };
 
+        let extra = |known: &[&str]| {
+            value
+                .as_object()
+                .expect("message has a role")
+                .iter()
+                .filter(|(key, _)| !known.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        };
+
         match role {
             "assistant" => Ok(ChatMessage::Assistant {
                 role: role.to_string(),
@@ -138,20 +159,16 @@ impl<'de> Deserialize<'de> for ChatMessage {
                         n.as_str().map(String::from)
                     }
                 }),
-                tool_calls: value.get("tool_calls").and_then(|tc| {
-                    if tc.is_null() {
-                        None
-                    } else {
-                        serde_json::from_value(tc.clone()).ok()
-                    }
-                }),
-                function_call: value.get("function_call").and_then(|fc| {
-                    if fc.is_null() {
-                        None
-                    } else {
-                        serde_json::from_value(fc.clone()).ok()
-                    }
-                }),
+                tool_calls: value
+                    .get("tool_calls")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value(v.clone()).map_err(D::Error::custom))
+                    .transpose()?,
+                function_call: value
+                    .get("function_call")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value(v.clone()).map_err(D::Error::custom))
+                    .transpose()?,
                 // `reasoning` is vLLM's canonical field. Prefer a usable canonical
                 // string when both keys are present; otherwise fall back to the
                 // deprecated `reasoning_content` alias, including when `reasoning`
@@ -161,14 +178,19 @@ impl<'de> Deserialize<'de> for ChatMessage {
                     .and_then(Value::as_str)
                     .or_else(|| value.get("reasoning_content").and_then(Value::as_str))
                     .map(String::from),
+                extra: extra(&[
+                    "role", "content", "name", "tool_calls", "function_call",
+                    "reasoning", "reasoning_content",
+                ]),
             }),
             "system" => Ok(ChatMessage::System {
+                extra: extra(&["role", "content", "name"]),
                 role: role.to_string(),
-                content: parse_content(
-                    value
-                        .get("content")
-                        .ok_or_else(|| D::Error::missing_field("content"))?,
-                )?,
+                content: match value.get("content").filter(|v| !v.is_null()) {
+                    Some(content) => Some(parse_content(content)?),
+                    None if value.get("tools").is_some() => None,
+                    None => return Err(D::Error::missing_field("content")),
+                },
                 name: value.get("name").and_then(|n| {
                     if n.is_null() {
                         None
@@ -184,6 +206,7 @@ impl<'de> Deserialize<'de> for ChatMessage {
                         .ok_or_else(|| D::Error::missing_field("content"))?,
                 )?;
                 Ok(ChatMessage::User {
+                    extra: extra(&["role", "content", "name"]),
                     role: role.to_string(),
                     content,
                     name: value.get("name").and_then(|n| {
@@ -196,6 +219,7 @@ impl<'de> Deserialize<'de> for ChatMessage {
                 })
             }
             "tool" => Ok(ChatMessage::Tool {
+                extra: extra(&["role", "content", "tool_call_id"]),
                 role: role.to_string(),
                 content: value
                     .get("content")
@@ -208,6 +232,7 @@ impl<'de> Deserialize<'de> for ChatMessage {
                     .to_string(),
             }),
             "function" => Ok(ChatMessage::Function {
+                extra: extra(&["role", "content", "name"]),
                 role: role.to_string(),
                 content: value
                     .get("content")
@@ -600,9 +625,12 @@ impl ChatCompletionRequest {
         }
         for message in &self.messages {
             match message {
-                ChatMessage::System { content, .. } => {
-                    for text in content.routing_texts() {
+                ChatMessage::System { content, extra, .. } => {
+                    for text in content.iter().flat_map(UserMessageContent::routing_texts) {
                         parts.push(format!("system:{}", text.trim()));
+                    }
+                    if let Some(tools) = extra.get("tools") {
+                        parts.push(format!("system_tools:{tools}"));
                     }
                 }
                 ChatMessage::User { content, .. } => {
@@ -695,9 +723,12 @@ impl GenerationRequest for ChatCompletionRequest {
         let mut parts = Vec::new();
         for message in &self.messages {
             match message {
-                ChatMessage::System { content, .. } => {
-                    for text in content.routing_texts() {
+                ChatMessage::System { content, extra, .. } => {
+                    for text in content.iter().flat_map(UserMessageContent::routing_texts) {
                         parts.push(format!("system:{}", text.trim()));
+                    }
+                    if let Some(tools) = extra.get("tools") {
+                        parts.push(format!("system_tools:{tools}"));
                     }
                 }
                 ChatMessage::User { content, .. } => {
@@ -1962,6 +1993,8 @@ pub struct Function {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub parameters: Value, // JSON Schema
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -4041,7 +4074,7 @@ mod tests {
 
         match message {
             ChatMessage::System {
-                content: UserMessageContent::Text(content),
+                content: Some(UserMessageContent::Text(content)),
                 ..
             } => assert_eq!(content, "You are a helpful assistant."),
             _ => panic!("Expected System message"),
@@ -4325,6 +4358,7 @@ mod tests {
     #[test]
     fn test_chat_message_roundtrip_serialization() {
         let original = ChatMessage::Assistant {
+            extra: Default::default(),
             role: "assistant".to_string(),
             content: Some(UserMessageContent::Text("Hello!".to_string())),
             name: None,

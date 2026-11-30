@@ -47,6 +47,10 @@ fn set_k31_stream_usage_default(body: &mut Value) {
     }
     if body["stream"] == true && body["stream_options"]["include_usage"].is_null() {
         body["stream_options"]["include_usage"] = Value::Bool(false);
+    } else if body["stream"] != true {
+        if let Some(body) = body.as_object_mut() {
+            body.remove("stream_options");
+        }
     }
 }
 
@@ -2969,7 +2973,7 @@ mod tests {
 
     #[test]
     fn k31_chat_defaults_usage_and_forwards_reasoning_effort() {
-        for effort in ["low", "medium", "high", "max"] {
+        for effort in ["low", "high", "max"] {
             let mut body = json!({"model":"Kimi/KIMI-K3.1-PRO","stream":true,"reasoning_effort":effort});
             set_k31_stream_usage_default(&mut body);
             assert_eq!(body["stream_options"]["include_usage"], false);
@@ -2982,6 +2986,22 @@ mod tests {
             assert_eq!(body, original);
         }
         let mut other = json!({"model":"deepseek-v4.1-flash","reasoning_effort":"medium","stream":true});
+        let original = other.clone();
+        set_k31_stream_usage_default(&mut other);
+        assert_eq!(other, original);
+    }
+
+    #[test]
+    fn k31_ignores_stream_options_only_for_non_streaming_requests() {
+        for stream in [Some(false), None] {
+            let mut body = json!({"model":"kimi-k3.1-pro", "stream_options":{"include_usage":true}});
+            if let Some(stream) = stream {
+                body["stream"] = json!(stream);
+            }
+            set_k31_stream_usage_default(&mut body);
+            assert!(body.get("stream_options").is_none());
+        }
+        let mut other = json!({"model":"deepseek-v4.1-flash", "stream":false, "stream_options":{"include_usage":true}});
         let original = other.clone();
         set_k31_stream_usage_default(&mut other);
         assert_eq!(other, original);

@@ -1,0 +1,35 @@
+{
+  "baseline": "K31 R7 production, vLLM 0.1.dev25356+gdbbc9e310 with tokmo patches",
+  "source_base_commit": "865834f67889300fd9bed11344aa25c524ee94ee",
+  "files": {
+    "vllm/entrypoints/openai/chat_completion/protocol.py": {
+      "before_sha256": "6bbed05ce5833d783d22ebe33ad7011acdb0ce64f99b1a5413741cc9e15bdbb3",
+      "after_sha256": "05b3f3b4184cc19740849743b0e6ea8817675dd81ee0d48d153eddeced3a2a94"
+    },
+    "vllm/entrypoints/openai/kimi_k31.py": {
+      "before_sha256": "2bf8dadde0fc33199b79a7432445d72e60c5c4a8cc1ca6da74fc4fee12008054",
+      "after_sha256": "a6537c6908322bde08e7098be2043a5c646fb134fab975588db5285300350551"
+    },
+    "vllm/reasoning/kimi_k3_reasoning_parser.py": {
+      "before_sha256": "8d879107968d1c811de8745616fa5fa21dc7a79febb079ed34e27d10b6fda2e5",
+      "after_sha256": "5df3427653a062218a8397e063533f4ac34791b2d71cbb30e44694a51727febf"
+    },
+    "vllm/renderers/chat_utils/chat_message.py": {
+      "before_sha256": "a69b5a3912a88630a833eda47ad34c94a9bccc8df2fa354a48b51ddd1701d369",
+      "after_sha256": "7c466b9aa3a4f8b9da4d1e78bf802e16ba9a77d379ff961343232f29f9bda5f5"
+    },
+    "vllm/renderers/chat_utils/types.py": {
+      "before_sha256": "4d5c669a8d120597b327208c417966c1eff397f8cc7b0e0f110158d55fc1134d",
+      "after_sha256": "4069818f56bfadc5efa9df4e89115806f43380504bb9ceadb2d73b3c72fcb407"
+    },
+    "vllm/renderers/kimi_k3.py": {
+      "before_sha256": "85e3de226626ba1de672f1c48b34fb7fa992c6ab1fe801a3893bcaaf6b02e324",
+      "after_sha256": "6e0a5ac7c680669298bd5a87986bf43488ebeea43d0479ee67f170526b1f6f79"
+    },
+    "vllm/renderers/online_renderer.py": {
+      "before_sha256": "18678a0bf63cd31a34e71aab57a63b63285dfe7ba3227b4df2065a0b4b64bcd3",
+      "after_sha256": "3b5b4ed5103c732771f2ba110911706eef87f90e22f50aa29ea0ae0ad6f5e1c7"
+    }
+  },
+  "source_commit": "128973003087b64a053c21ba5ce068a4f5ac8bbe"
+}

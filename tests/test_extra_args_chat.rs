@@ -1,5 +1,58 @@
 //! Tests that unknown/extra fields in ChatCompletionRequest are preserved through serde roundtrip.
+use serde_json::json;
 use vllm_router_rs::protocols::spec::ChatCompletionRequest;
+
+#[test]
+fn kimi_dynamic_declarations_survive_without_content_or_hoisting() {
+    let tool = json!({"type":"function","function":{
+        "name":"Calculator","description":"Calculate an expression",
+        "parameters":{"type":"object","properties":{"expr":{"type":"string"}},"required":["expr"]},
+        "strict":true
+    }});
+    let original = json!({"model":"kimi-k3.1-pro","tool_choice":"required", "messages":[
+        {"role":"user","content":"Compute 23 * 47"},
+        {"role":"system","tools":[tool.clone()]}
+    ]});
+    let request: ChatCompletionRequest = serde_json::from_value(original.clone()).unwrap();
+    let forwarded = serde_json::to_value(&request).unwrap();
+    assert_eq!(forwarded["messages"], original["messages"]);
+    assert!(forwarded.get("tools").is_none());
+    let routing = request.extract_full_history_routing_text();
+    assert!(routing.find("user:").unwrap() < routing.find("system_tools:").unwrap());
+    assert!(routing.contains("Calculator"));
+}
+
+#[test]
+fn partial_history_and_strict_function_metadata_reach_backend() {
+    let input = json!({"model":"kimi-k3.1-pro","messages":[
+        {"role":"user","content":"Compute 2+2","partial":false},
+        {"role":"assistant","content":null,"reasoning_content":"Use calculator", "tool_calls":[
+            {"id":"call1","type":"function","function":{"name":"calc","arguments":"{}"}}
+        ]},
+        {"role":"tool","name":"calc","tool_call_id":"call1","content":"4"},
+        {"role":"assistant","name":"Kimi","content":"The answer is ","partial":true}
+    ],"tools":[{"type":"function","function":{
+        "name":"calc","description":"Calculate","parameters":{"type":"object"},"strict":true
+    }}]});
+    let request: ChatCompletionRequest = serde_json::from_value(input.clone()).unwrap();
+    let forwarded = serde_json::to_value(request).unwrap();
+    assert_eq!(forwarded["messages"][0]["partial"], false);
+    assert_eq!(forwarded["messages"][1]["reasoning"], "Use calculator");
+    assert_eq!(forwarded["messages"][2], input["messages"][2]);
+    assert_eq!(forwarded["messages"][3], input["messages"][3]);
+    assert_eq!(forwarded["tools"], input["tools"]);
+}
+
+#[test]
+fn malformed_assistant_calls_are_rejected_instead_of_silently_dropped() {
+    for field in ["tool_calls", "function_call"] {
+        let mut request = json!({"messages":[{"role":"assistant","content":"hello"}]});
+        request["messages"][0][field] = json!(42);
+        assert!(serde_json::from_value::<ChatCompletionRequest>(request).is_err());
+    }
+    let missing = json!({"messages":[{"role":"system"}]});
+    assert!(serde_json::from_value::<ChatCompletionRequest>(missing).is_err());
+}
 
 #[test]
 fn test_extra_fields_preserved_on_deserialize() {

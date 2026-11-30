@@ -1,0 +1,432 @@
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -39,6 +39,10 @@
+     validate_structured_outputs_structural_tag,
+ )
+ from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
++from vllm.entrypoints.openai.kimi_k31 import (
++    is_k31_model_name,
++    normalize_k31_chat_request,
++)
+ from vllm.exceptions import VLLMValidationError
+ from vllm.logger import init_logger
+ from vllm.logprobs import Logprob
+@@ -239,6 +243,26 @@
+ 
+ 
+ class ChatCompletionRequest(OpenAIBaseModel):
++    _k31_global_tool_count: int | None = PrivateAttr(default=None)
++
++    @property
++    def template_tools(self) -> list[ChatCompletionToolsParam] | None:
++        if self._k31_global_tool_count is None:
++            return self.tools
++        return (self.tools or [])[: self._k31_global_tool_count] or None
++
++    @model_serializer(mode="wrap")
++    def _serialize_chat_request(self, handler, info):
++        data = handler(self)
++        if self._k31_global_tool_count is not None and "tools" in data:
++            data["tools"] = [
++                tool.model_dump(mode=info.mode, exclude_none=info.exclude_none)
++                for tool in self.template_tools or []
++            ] or None
++            if data["tools"] is None and info.exclude_none:
++                data.pop("tools")
++        return data
++
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/chat/create
+     messages: list[ChatCompletionMessageParam]
+@@ -1137,6 +1161,17 @@
+         return data
+ 
+ 
++    @model_validator(mode="wrap")
++    @classmethod
++    def _k31_chat_compat(cls, data, handler):
++        if not isinstance(data, dict) or not is_k31_model_name(data.get("model")):
++            return handler(data)
++        normalized, count = normalize_k31_chat_request(data)
++        request = handler(normalized)
++        request._k31_global_tool_count = count
++        return request
++
++
+ class BatchChatCompletionRequest(OpenAIBaseModel):
+     """Request model for the /v1/chat/completions/batch endpoint.
+ 
+--- a/vllm/entrypoints/openai/kimi_k31.py
++++ b/vllm/entrypoints/openai/kimi_k31.py
+@@ -2,7 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Kimi K3.1 API parameters shared by the OpenAI-compatible endpoints."""
+ 
+-from typing import TYPE_CHECKING, Literal
++from copy import deepcopy
++from typing import TYPE_CHECKING, Any, Literal
+ 
+ from pydantic import BaseModel
+ 
+@@ -14,6 +15,115 @@
+ 
+ K31_SAMPLING = {"temperature": 1.0, "top_p": 0.95}
+ K31_DEFAULT_OUTPUT_TOKENS = 131072
++
++
++def normalize_k31_chat_request(data: dict[str, Any]) -> tuple[dict[str, Any], int]:
++    """Build the parser's inventory without moving model-visible declarations."""
++    data = deepcopy(data)
++    global_tools = data.get("tools")
++    if global_tools is None:
++        global_tools = []
++    if not isinstance(global_tools, list):
++        raise VLLMValidationError("tools must be an array", parameter="tools")
++    inventory = list(global_tools)
++    known = {}
++    for tool in global_tools:
++        if isinstance(tool, dict) and isinstance(tool.get("function"), dict):
++            known[tool["function"].get("name")] = tool
++    messages = data.get("messages")
++    if not isinstance(messages, list):
++        return data, len(global_tools)
++    has_partial = False
++    for index, message in enumerate(messages):
++        if not isinstance(message, dict):
++            continue
++        field = f"messages.{index}"
++        if "partial" in message:
++            partial = message["partial"]
++            if not isinstance(partial, bool):
++                raise VLLMValidationError(
++                    "partial must be a boolean", parameter=f"{field}.partial"
++                )
++            if partial:
++                has_partial = True
++                if message.get("role") != "assistant" or index != len(messages) - 1:
++                    raise VLLMValidationError(
++                        "partial is only valid on the final assistant message",
++                        parameter=f"{field}.partial",
++                    )
++                if not isinstance(message.get("content"), str) or message.get(
++                    "tool_calls"
++                ):
++                    raise VLLMValidationError(
++                        "partial requires text content without tool calls",
++                        parameter=f"{field}.content",
++                    )
++                data["continue_final_message"] = True
++                data["add_generation_prompt"] = False
++        if "tools" not in message:
++            continue
++        definitions = message["tools"]
++        if message.get("role") != "system":
++            raise VLLMValidationError(
++                "Dynamic tools require a system message", parameter=f"{field}.tools"
++            )
++        if message.get("content") not in (None, ""):
++            raise VLLMValidationError(
++                "A dynamic tool declaration cannot also contain content",
++                parameter=f"{field}.content",
++            )
++        if not isinstance(definitions, list) or not definitions:
++            raise VLLMValidationError(
++                "Dynamic tools must be a non-empty array", parameter=f"{field}.tools"
++            )
++        for offset, tool in enumerate(definitions):
++            parameter = f"{field}.tools.{offset}"
++            function = tool.get("function") if isinstance(tool, dict) else None
++            if (
++                not isinstance(function, dict)
++                or tool.get("type") != "function"
++                or not isinstance(function.get("name"), str)
++                or not function["name"]
++                or not isinstance(function.get("description"), str)
++                or not isinstance(function.get("parameters"), dict)
++            ):
++                raise VLLMValidationError(
++                    "Dynamic tools require a complete function definition "
++                    "with name, description and parameters",
++                    parameter=parameter,
++                )
++            name = function["name"]
++            if name in known:
++                if known[name] != tool:
++                    raise VLLMValidationError(
++                        "Conflicting definitions for the same tool name",
++                        parameter=f"{parameter}.function.name",
++                    )
++            else:
++                inventory.append(tool)
++                known[name] = tool
++    if has_partial:
++        response_format = data.get("response_format") or {}
++        if (
++            not isinstance(response_format, dict)
++            or response_format.get("type", "text") != "text"
++            or data.get("structured_outputs")
++        ):
++            raise VLLMValidationError(
++                "Partial continuation with structured output constraints is not supported",
++                parameter="response_format",
++            )
++        if inventory and data.get("tool_choice", "auto") != "none":
++            raise VLLMValidationError(
++                "Partial text continuation with tools requires tool_choice='none'",
++                parameter="tool_choice",
++            )
++    data["tools"] = inventory or None
++    # Accept client libraries that always send usage options; there are no
++    # streaming chunks to configure for a non-streaming request.
++    if not data.get("stream"):
++        data.pop("stream_options", None)
++    return data, len(global_tools)
+ 
+ 
+ def is_k31_model_name(name: str | None) -> bool:
+@@ -44,6 +154,12 @@
+     request: "ChatCompletionRequest | ResponsesRequest",
+     effort: str | None,
+ ) -> None:
++    choice = getattr(request, "tool_choice", None)
++    if choice is not None and not isinstance(choice, str):
++        raise VLLMValidationError(
++            "tool_choice 'specified' is incompatible with thinking enabled",
++            parameter="tool_choice",
++        )
+     for name, expected in {
+         **K31_SAMPLING,
+         "presence_penalty": 0,
+--- a/vllm/reasoning/kimi_k3_reasoning_parser.py
++++ b/vllm/reasoning/kimi_k3_reasoning_parser.py
+@@ -129,6 +129,10 @@
+         self._response_open_ids = tokenizer.encode(
+             self._response_open, add_special_tokens=False
+         )
++        self._response_close_ids = tokenizer.encode(
++            self._response_close, add_special_tokens=False
++        )
++        self._continuing_response = False
+         self._last_streaming_delta_token_ids: tuple[int, ...] | None = None
+         self._last_streaming_content_token_ids: list[int] | None = None
+ 
+@@ -148,6 +152,21 @@
+         if hasattr(request, "spaces_between_special_tokens"):
+             request.spaces_between_special_tokens = False
+         return request
++
++    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
++        # Partial mode can consume the response opener in the prompt. Only
++        # structural token IDs count; literal marker text is encoded ordinarily.
++        self._continuing_response = (
++            rfind_token_sequences(
++                prompt_token_ids,
++                (
++                    self._response_open_ids,
++                    self._response_close_ids,
++                    self._think_open_ids,
++                ),
++            )[1]
++            == 0
++        )
+ 
+     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+         if not self._thinking_enabled:
+@@ -161,9 +180,10 @@
+         # marker). A missing open marker (e.g. it was consumed as the generation
+         # prefix) means a close marker alone ends reasoning, which is what
+         # "close is the newest marker" already encodes.
+-        return (
+-            _newest_marker(input_ids, self._think_close_ids, self._think_open_ids) == 0
+-        )
++        return rfind_token_sequences(
++            input_ids,
++            (self._think_close_ids, self._think_open_ids, self._response_open_ids),
++        )[1] in (0, 2)
+ 
+     def is_reasoning_end_streaming(
+         self, input_ids: Sequence[int], delta_ids: Iterable[int]
+@@ -179,18 +199,19 @@
+         which makes the scheduler O(context) per request per step and starves the
+         GPU on long agentic contexts.
+         """
+-        if not self._thinking_enabled:
++        if not self._thinking_enabled or self._continuing_response:
+             return True
+         delta = list(delta_ids)
+         if not delta:
+             return False
+-        carry = max(len(self._think_close_ids), len(self._think_open_ids)) - 1
++        markers = (self._think_close_ids, self._think_open_ids, self._response_open_ids)
++        carry = max(map(len, markers)) - 1
+         head = len(input_ids) - len(delta)
+         window = list(input_ids[max(0, head - carry) : head]) + delta
+-        return _newest_marker(window, self._think_close_ids, self._think_open_ids) == 0
++        return rfind_token_sequences(window, markers)[1] in (0, 2)
+ 
+     def _extract_content_ids(self, input_ids: list[int]) -> list[int]:
+-        if not self._thinking_enabled:
++        if not self._thinking_enabled or self._continuing_response:
+             return input_ids
+         idx = _subseq_index(input_ids, self._think_close_ids)
+         if idx == -1:
+@@ -207,7 +228,7 @@
+         return self._extract_content_ids(input_ids)
+ 
+     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
+-        if not self._thinking_enabled:
++        if not self._thinking_enabled or self._continuing_response:
+             return 0
+         think_open = self._think_open_ids
+         think_close = self._think_close_ids
+@@ -297,7 +318,7 @@
+             generation prefix
+         `rest` is whatever follows the close marker, fed on to the tool parser.
+         """
+-        if not self._thinking_enabled:
++        if not self._thinking_enabled or self._continuing_response:
+             return None, self._content_after_reasoning(model_output, request)
+ 
+         m_open = self._think_open_re.search(model_output)
+@@ -415,7 +436,7 @@
+     ) -> DeltaMessage | None:
+         self._last_streaming_delta_token_ids = None
+         self._last_streaming_content_token_ids = None
+-        if not self._thinking_enabled:
++        if not self._thinking_enabled or self._continuing_response:
+             return DeltaMessage(content=delta_text)
+ 
+         # reasoning already ended -> downstream content
+--- a/vllm/renderers/chat_utils/chat_message.py
++++ b/vllm/renderers/chat_utils/chat_message.py
+@@ -691,7 +691,10 @@
+         if "task" in message and isinstance(message["task"], str):
+             result_msg["task"] = message["task"]
+ 
+-        if role == "developer":
++        if "partial" in message:
++            result_msg["partial"] = message["partial"]
++
++        if role == "developer" or (role == "system" and "tools" in message):
+             result_msg["tools"] = message.get("tools", None)
+     return result
+ 
+--- a/vllm/renderers/chat_utils/types.py
++++ b/vllm/renderers/chat_utils/types.py
+@@ -287,6 +287,9 @@
+     role: Required[str]
+     """The role of the message's author."""
+ 
++    partial: bool
++    """Continue the final assistant prefix (Kimi)."""
++
+     content: str | list[ChatCompletionContentPartParam]
+     """The contents of the message."""
+ 
+@@ -324,6 +327,9 @@
+ class ConversationMessage(TypedDict, total=False):
+     role: Required[str]
+     """The role of the message's author."""
++
++    partial: bool
++    """Continue the final assistant prefix (Kimi)."""
+ 
+     content: str | None | list[dict[str, str]]
+     """The contents of the message"""
+--- a/vllm/renderers/kimi_k3.py
++++ b/vllm/renderers/kimi_k3.py
+@@ -145,6 +145,11 @@
+         while i < len(conversation) and conversation[i].get("role") == "tool":
+             i += 1
+         if i == block_start:
++            if strict_tool_ids:
++                raise VLLMValidationError(
++                    "Every assistant tool call requires a tool result",
++                    parameter="tool_call_id",
++                )
+             continue
+ 
+         # Try to resolve every tool message in the block.
+@@ -174,10 +179,53 @@
+             enriched["index"] = position + 1
+             resolved.append((position, order, enriched))
+         else:
++            if strict_tool_ids and len(matched) != len(tool_calls):
++                raise VLLMValidationError(
++                    "Every assistant tool call requires a tool result",
++                    parameter="tool_call_id",
++                )
+             resolved.sort(key=lambda item: (item[0], item[1]))
+             normalized.extend(item for _, _, item in resolved)
+ 
+     return normalized
++
++
++def _apply_k31_partial_template(tokenizer, conversation, kwargs) -> list[int]:
++    """Keep the native assistant prefix open, with user text encoded ordinarily."""
++    if not conversation or conversation[-1].get("role") != "assistant":
++        raise VLLMValidationError(
++            "Partial mode requires a final assistant message", parameter="messages"
++        )
++    final = conversation[-1]
++    if not isinstance(final.get("content"), str) or final.get("tool_calls"):
++        raise VLLMValidationError(
++            "Partial mode requires text content without tool calls",
++            parameter="messages",
++        )
++    history_kwargs = {**kwargs, "add_generation_prompt": False}
++    history_kwargs.pop("continue_final_message", None)
++    history_ids = tokenizer.apply_chat_template(conversation[:-1], **history_kwargs)
++    prefix_ids = tokenizer.apply_chat_template(
++        [final],
++        tokenize=True,
++        add_generation_prompt=False,
++        thinking=kwargs.get("thinking", True),
++        thinking_effort=None,
++    )
++    # These are native XTML control segments, not a search through user text.
++    suffix = []
++    for text, structural in (
++        ("<|close|>", True), ("response", False), ("<|sep|>", True),
++        ("<|close|>", True), ("message", False), ("<|sep|>", True),
++        ("<|end_of_msg|>", True),
++    ):
++        suffix.extend(tokenizer._encode_text_piece(text, allow_special_tokens=structural))
++    if not suffix or prefix_ids[-len(suffix):] != suffix:
++        raise VLLMValidationError(
++            "Tokenizer does not expose the expected Kimi assistant suffix",
++            parameter="messages",
++        )
++    return history_ids + prefix_ids[:-len(suffix)]
+ 
+ 
+ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
+@@ -244,6 +292,11 @@
+         if params.response_format is not None:
+             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
+         kwargs["tokenize"] = True
++        if (
++            self.model_config.hf_config.model_type == "kimi_k31"
++            and kwargs.get("continue_final_message")
++        ):
++            return _apply_k31_partial_template(tokenizer, conversation, kwargs)
+         return tokenizer.apply_chat_template(conversation, **kwargs)
+ 
+     def render_messages(
+--- a/vllm/renderers/online_renderer.py
++++ b/vllm/renderers/online_renderer.py
+@@ -298,12 +298,12 @@
+                     "--tool-call-parser to be set"
+                 )
+ 
+-        if request.tools is None or (
++        if request.template_tools is None or (
+             request.tool_choice == "none" and self.exclude_tools_when_tool_choice_none
+         ):
+             tool_dicts = None
+         else:
+-            tool_dicts = [tool.model_dump() for tool in request.tools]
++            tool_dicts = [tool.model_dump() for tool in request.template_tools]
+ 
+         if not self.use_harmony:
+             # Common case.

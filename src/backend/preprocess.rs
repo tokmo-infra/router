@@ -297,14 +297,26 @@ fn spec_messages_to_upstream(
         .iter()
         .map(|message| {
             Ok(match message {
-                SpecChatMessage::System { content, .. } => system_text(user_content_text(content)?),
+                SpecChatMessage::System { content, extra, .. } => {
+                    if extra.contains_key("tools") {
+                        return Err(anyhow!("dynamic tools require the HTTP Kimi backend"));
+                    }
+                    let content = content.as_ref().ok_or_else(|| {
+                        anyhow!("system content is required on the gRPC path")
+                    })?;
+                    system_text(user_content_text(content)?)
+                }
                 SpecChatMessage::User { content, .. } => user_text(user_content_text(content)?),
                 SpecChatMessage::Assistant {
                     content,
                     tool_calls,
                     reasoning,
+                    extra,
                     ..
                 } => {
+                    if extra.get("partial").and_then(serde_json::Value::as_bool) == Some(true) {
+                        return Err(anyhow!("partial messages require the HTTP Kimi backend"));
+                    }
                     let mut blocks = Vec::new();
                     if let Some(reasoning) = reasoning.as_ref().filter(|text| !text.is_empty()) {
                         blocks.push(AssistantContentBlock::Reasoning {
