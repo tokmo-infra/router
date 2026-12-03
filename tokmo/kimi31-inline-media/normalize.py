@@ -12,19 +12,17 @@ from fractions import Fraction
 from pathlib import Path
 
 import av
-from PIL import Image, ImageOps
+from PIL import Image
 
 MIB = 1024 * 1024
-IMAGE_BYTES = 4 * MIB
 VIDEO_BYTES = 100_000_000  # 100 MB on the wire, before base64
 MAX_INPUT_BYTES = 256 * MIB
 MAX_SOURCE_PIXELS = 178_956_970  # Existing vLLM pixel guard
 DECODE_BYTES = 256 * MIB
-IMAGE_TOKENS = 4096
-REQUEST_TOKENS = 8192  # visual embeddings only; text and timestamps are additional
+VIDEO_TOKENS = 8192  # Local video admission policy, independent of image history.
 MAX_VIDEO_FRAMES = 96
 FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
-POLICY = "kimi31-inline-v2"
+POLICY = "kimi31-inline-v3"
 
 
 class MediaPolicyError(ValueError):
@@ -211,7 +209,8 @@ def normalize_video(raw, budget):
     )
 
 
-def normalize_image(raw, mime, budget):
+def normalize_image(raw, mime):
+    """Validate without rewriting; the checkpoint processor resizes each image."""
     try:
         with Image.open(io.BytesIO(raw)) as pic:
             w, h = pic.size
@@ -221,44 +220,16 @@ def normalize_image(raw, mime, budget):
                 )
             if getattr(pic, "n_frames", 1) != 1:
                 raise MediaPolicyError("Animated images require a video input")
-            used = native_cells(w, h, 65536)
-            if used <= budget and len(raw) <= IMAGE_BYTES and w * h * 4 <= DECODE_BYTES:
-                return raw, mime, used
-            size = fit(w, h, budget)
-            if pic.format == "JPEG":
-                pic.draft("RGB", size)
-            oriented = ImageOps.exif_transpose(pic)
-            if pic.getexif().get(274) in (5, 6, 7, 8):
-                size = size[::-1]
-            oriented.thumbnail(size, Image.Resampling.LANCZOS)
-            has_alpha = oriented.has_transparency_data
-            converted = oriented.convert("RGBA" if has_alpha else "RGB")
-            # Preserve transparency and sharp edges for PNG/WebP inputs.
-            output = "image/jpeg" if mime == "image/jpeg" else "image/png"
-            for _ in range(8):
-                buf = io.BytesIO()
-                if output == "image/jpeg":
-                    converted.save(
-                        buf, "JPEG", quality=88, subsampling=0, optimize=True
-                    )
-                else:
-                    converted.save(buf, "PNG", compress_level=6)
-                if buf.tell() <= IMAGE_BYTES:
-                    return buf.getvalue(), output, cells(*converted.size)
-                converted.thumbnail(
-                    tuple(max(1, int(e * 0.8)) for e in converted.size),
-                    Image.Resampling.LANCZOS,
-                )
+            pic.verify()
+            return raw, mime, native_cells(w, h, 65536)
     except (OSError, Image.DecompressionBombError) as e:
         raise MediaPolicyError("Cannot read the image") from e
-    raise MediaPolicyError("Could not fit the image into the configured budget")
 
 
 def normalize_chat(request):
     """Return a new Chat payload, preserving unchanged parts, order and tenant cache salt."""
     messages = []
     report = []
-    remaining = REQUEST_TOKENS
     input_bytes = 0
     videos = 0
     if not isinstance(request, dict) or not isinstance(request.get("messages"), list):
@@ -266,16 +237,6 @@ def normalize_chat(request):
     source_messages = request["messages"]
     if not all(isinstance(msg, dict) for msg in source_messages):
         raise MediaPolicyError("Expected an object for each Chat message")
-    pending = sum(
-        1
-        for msg in source_messages
-        if isinstance(msg.get("content"), list)
-        for part in msg["content"]
-        if isinstance(part, dict) and part.get("type") in ("image_url", "video_url")
-    )
-    if pending > REQUEST_TOKENS // 64:
-        raise MediaPolicyError("Too many visual items for the request token budget")
-    reserve = min(1024, REQUEST_TOKENS // max(1, pending))
     for message in source_messages:
         content = message.get("content")
         if not isinstance(content, list):
@@ -312,20 +273,13 @@ def normalize_chat(request):
                 raise MediaPolicyError(
                     "Empty media or request exceeds input byte limit"
                 )
-            pending -= 1
-            # Reserve room for later items so an early large clip cannot starve the last image.
-            item_budget = remaining - reserve * pending
             if kind == "video_url":
                 videos += 1
                 if videos > 1:
                     raise MediaPolicyError("At most one video per request")
-                encoded, out_type, tokens = normalize_video(raw, item_budget)
+                encoded, out_type, tokens = normalize_video(raw, VIDEO_TOKENS)
             else:
-                encoded, out_type, tokens = normalize_image(
-                    raw, mime, min(item_budget, IMAGE_TOKENS)
-                )
-            remaining -= tokens
-            assert remaining >= 0
+                encoded, out_type, tokens = normalize_image(raw, mime)
             changed = encoded is not raw
             if changed:
                 newurl = (
