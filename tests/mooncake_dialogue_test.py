@@ -14,6 +14,7 @@ from uuid import uuid4
 
 
 RESPONSES = "/v1/responses"
+CHAT = "/v1/chat/completions"
 MESSAGES = "/v1/messages"
 COUNT = MESSAGES + "/count_tokens"
 USAGE = {
@@ -75,7 +76,45 @@ class Worker(BaseHTTPRequestHandler):
                 400,
             )
             return
-        if self.path == MESSAGES:
+        if self.path == CHAT:
+            response = {
+                "id": f"chatcmpl_{role}_{uuid4().hex}",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "length" if role == "P" else "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 25,
+                    "completion_tokens": 1,
+                    "total_tokens": 26,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 17,
+                        "cache_write_tokens": USAGE["cache_creation_input_tokens"],
+                    },
+                },
+            }
+            events = [
+                (
+                    "chat.completion.chunk",
+                    {
+                        **response,
+                        "object": "chat.completion.chunk",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "OK"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                )
+            ]
+        elif self.path == MESSAGES:
             usage = dict(USAGE)
             fixture = body["messages"][0]["content"]
             if fixture == "missing usage":
@@ -85,6 +124,7 @@ class Worker(BaseHTTPRequestHandler):
             )
             response = {
                 "type": "message",
+                "model": body["model"],
                 "role": "assistant",
                 "content": [{"type": "text", "text": "OK"}],
                 "stop_reason": reason,
@@ -109,6 +149,7 @@ class Worker(BaseHTTPRequestHandler):
             response = {
                 "id": f"resp_{role}_{uuid4().hex}",
                 "object": "response",
+                "model": body["model"],
                 "status": "completed",
                 "previous_response_id": None,
                 "output": [
@@ -121,7 +162,10 @@ class Worker(BaseHTTPRequestHandler):
                 ],
                 "usage": {
                     "input_tokens": 25,
-                    "input_tokens_details": {"cached_tokens": 17},
+                    "input_tokens_details": {
+                        "cached_tokens": 17,
+                        "cache_write_tokens": USAGE["cache_creation_input_tokens"],
+                    },
                 },
             }
             events = [
@@ -148,6 +192,8 @@ class Worker(BaseHTTPRequestHandler):
             f"event: {name}\r\ndata: {json.dumps(event)}\r\n\r\n".encode()
             for name, event in events
         )
+        if self.path == CHAT:
+            raw += b"data: [DONE]\r\n\r\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -245,7 +291,9 @@ class MooncakeDialogueTest(unittest.TestCase):
             with self.http.open(req, timeout=5) as r:
                 if r.headers.get_content_type() == "text/event-stream":
                     return r.status, [
-                        json.loads(line[5:]) for line in r if line.startswith(b"data:")
+                        json.loads(line[5:])
+                        for line in r
+                        if line.startswith(b"data:") and line[5:].strip() != b"[DONE]"
                     ]
                 return r.status, json.load(r)
         except urllib.error.HTTPError as e:
@@ -390,10 +438,13 @@ class MooncakeDialogueTest(unittest.TestCase):
         )
         self.assertEqual([c[0] for c in self.calls[start:]], ["P"])
 
-    def test_responses_compatibility_at_ingress(self):
+    def test_canonical_responses_from_gateway_reach_both_workers(self):
         function = {"name": "lookup", "parameters": {"type": "object"}, "strict": False}
         parts = [{"type": "output_text", "text": "first", "annotations": []}]
-        history = [{"role": "assistant", "content": parts}, user("next")]
+        history = [
+            {"type": "message", "role": "assistant", "content": parts},
+            user("next"),
+        ]
         for stream in (False, True):
             with self.subTest(stream=stream):
                 start = len(self.calls)
@@ -401,11 +452,8 @@ class MooncakeDialogueTest(unittest.TestCase):
                     RESPONSES,
                     {
                         "input": history,
-                        "tools": [{"type": "function", "function": function}],
-                        "tool_choice": {
-                            "type": "function",
-                            "function": {"name": "lookup"},
-                        },
+                        "tools": [{"type": "function", **function}],
+                        "tool_choice": {"type": "function", "name": "lookup"},
                         "stream": stream,
                     },
                 )
@@ -436,20 +484,89 @@ class MooncakeDialogueTest(unittest.TestCase):
                     self.calls[start][3]["input"][0], {"type": "message", **history[0]}
                 )
 
+    def test_gateway_effective_parameters_are_model_independent(self):
+        # Synthetic B requests prove that the Router does not apply customer
+        # profiles. Public model defaults are covered by the Shim's A->B tests.
+        for model in ("deepseek-v4.1-flash-1017", "kimi-k3.1-pro", "another-model"):
+            for path in (CHAT, RESPONSES, MESSAGES):
+                for stream in (False, True):
+                    for temperature in (None, 0.0, 0.5):
+                        with self.subTest(
+                            model=model,
+                            path=path,
+                            stream=stream,
+                            temperature=temperature,
+                        ):
+                            body = {"model": model, "stream": stream, "top_p": 0.75}
+                            if temperature is not None:
+                                body["temperature"] = temperature
+                            if path == RESPONSES:
+                                body.update(
+                                    input="normal",
+                                    store=False,
+                                    max_output_tokens=128,
+                                    reasoning={"effort": "high"},
+                                )
+                            else:
+                                body.update(
+                                    messages=[user("normal")],
+                                    max_tokens=128,
+                                    thinking={"type": "enabled"},
+                                )
+                            start = len(self.calls)
+                            status, result = self.post(path, body)
+                            self.assertEqual(status, 200, result)
+                            prefill, decode = self.calls[start:]
+                            self.assertEqual((prefill[0], decode[0]), ("P", "D"))
+                            for call in (prefill, decode):
+                                sent = call[3]
+                                self.assertEqual(sent["model"], model)
+                                self.assertEqual(sent["top_p"], body["top_p"])
+                                if temperature is None:
+                                    self.assertNotIn("temperature", sent)
+                                else:
+                                    self.assertEqual(sent["temperature"], temperature)
+                            for field, value in body.items():
+                                self.assertEqual(decode[3][field], value)
+                            self.assertNotIn("stream_options", decode[3])
+                            self.assertEqual(
+                                decode[3]["kv_transfer_params"][
+                                    "remote_prefill_cached_tokens"
+                                ],
+                                17,
+                            )
+                            if model == "kimi-k3.1-pro":
+                                self.assertEqual(
+                                    decode[3]["kv_transfer_params"][
+                                        "remote_prefill_cache_creation_tokens"
+                                    ],
+                                    USAGE["cache_creation_input_tokens"],
+                                )
+
+    def test_explicit_chat_usage_options_reach_decode(self):
+        for stream in (False, True):
+            for include_usage in (False, True):
+                with self.subTest(stream=stream, include_usage=include_usage):
+                    options = {"include_usage": include_usage}
+                    start = len(self.calls)
+                    status, result = self.post(
+                        CHAT,
+                        {
+                            "model": "kimi-k3.1-pro",
+                            "messages": [user("normal")],
+                            "max_tokens": 128,
+                            "stream": stream,
+                            "stream_options": options,
+                        },
+                    )
+                    self.assertEqual(status, 200, result)
+                    prefill, decode = self.calls[start:]
+                    # P is an internal non-streaming execution phase; D retains
+                    # the effective request including explicit false values.
+                    self.assertNotIn("stream_options", prefill[3])
+                    self.assertEqual(decode[3]["stream_options"], options)
+
     def test_responses_validation_errors(self):
-        start = len(self.calls)
-        status, raw = self.post(
-            RESPONSES,
-            {
-                "input": "ok",
-                "tools": [
-                    {"type": "function", "name": "one", "function": {"name": "two"}}
-                ],
-            },
-        )
-        self.assertEqual(status, 400)
-        self.assertEqual(json.loads(raw)["error"]["param"], "tools[0].name")
-        self.assertEqual(len(self.calls), start)
         for stream in (True, False):
             start = len(self.calls)
             status, raw = self.post(

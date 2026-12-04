@@ -403,7 +403,7 @@ async fn v1_responses(
         Ok(parts) => parts,
         Err(error) => return error,
     };
-    let Json(mut body) = match Json::<serde_json::Value>::from_request(request, &state).await {
+    let Json(body) = match Json::<serde_json::Value>::from_request(request, &state).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
@@ -411,13 +411,7 @@ async fn v1_responses(
         return error;
     }
     drop(bytes);
-    if let Err((param, message)) = crate::protocols::responses_compat::normalize(&mut body) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"type": "invalid_request_error", "param": param, "message": message}})),
-        )
-            .into_response();
-    }
+    // The Shim binding supplies canonical Responses items and tool definitions.
 
     state
         .router
