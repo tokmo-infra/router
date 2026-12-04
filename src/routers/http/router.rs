@@ -1,4 +1,4 @@
-use super::coupled_deepseek::{may_have_media, CoupledDeepseek};
+use super::coupled_deepseek::CoupledDeepseek;
 use super::program_adapter::ProgramCompletion;
 use crate::config::types::RetryConfig;
 use crate::core::{
@@ -2254,38 +2254,10 @@ impl RouterTrait for Router {
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        let Some(frontend) = self.coupled_deepseek.as_ref().filter(|frontend| {
-            frontend
-                .media
-                .ds_request(&serde_json::json!({"model": body.model}))
-        }) else {
-            return self
-                .route_typed_request(headers, body, "/v1/chat/completions", model_id)
-                .await;
-        };
-        let normalized;
-        let (request, stats) = if body.messages.iter().any(may_have_media) {
-            let mut json = match serde_json::to_value(body) {
-                Ok(json) => json,
-                Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-            };
-            let stats = match frontend.media.prepare(&mut json).await {
-                Ok(stats) => stats,
-                Err(response) => return response,
-            };
-            normalized = match serde_json::from_value(json) {
-                Ok(request) => request,
-                Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-            };
-            (&normalized, stats)
-        } else {
-            (body, (0, 0))
-        };
-        let mut response = self
-            .route_typed_request(headers, request, "/v1/chat/completions", model_id)
-            .await;
-        frontend.media.add_headers(&mut response, stats);
-        response
+        // Shim supplies effective controls and canonical media bytes. The
+        // shared Router only selects the engine; do not decode or rewrite here.
+        self.route_typed_request(headers, body, "/v1/chat/completions", model_id)
+            .await
     }
 
     async fn route_completion(
@@ -2482,16 +2454,12 @@ impl RouterTrait for Router {
                     path,
                     "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens"
                 )
-                && frontend.media.ds_request(&body)
+                && frontend.matches_model(body["model"].as_str())
         });
         let Some(frontend) = frontend else {
             return self
                 .proxy_transparent(headers, path, method, body, false)
                 .await;
-        };
-        let stats = match frontend.media.prepare(&mut body).await {
-            Ok(stats) => stats,
-            Err(response) => return response,
         };
         let turn = match (path, &frontend.history) {
             ("/v1/responses", Some(history)) => match history.prepare(headers, &mut body) {
@@ -2503,11 +2471,10 @@ impl RouterTrait for Router {
         let response = self
             .proxy_transparent(headers, path, method, body, true)
             .await;
-        let mut response = match turn {
+        let response = match turn {
             Some(turn) => turn.finish(response).await,
             None => response,
         };
-        frontend.media.add_headers(&mut response, stats);
         response
     }
 }

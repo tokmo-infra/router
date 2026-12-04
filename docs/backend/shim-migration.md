@@ -19,6 +19,7 @@ a second policy implementation in the new branch:
 | DeepSeek thinking/temperature normalization | Resolved thinking controls and sampling values; Router does not force temperature to 1.0 |
 | Messages `output_config.effort=none` compatibility | Native executable controls such as disabled thinking, chosen by the profile |
 | Kimi Chat stream usage default | Profile-selected `stream_options`, including explicit false or absence |
+| K31/DS media validation and conversion | Canonical media bytes from Shim Worker; no embedded Python/FFmpeg pool or image dependency in the new Router |
 | Responses wrapped tools/choices and abbreviated assistant items | Canonical flat function definitions/choices and item discriminators; Shim handles public conflict errors |
 
 The Router forwards effective values across models. Its internal P leg still
@@ -28,8 +29,14 @@ execution controls, not customer parameter policies.
 
 ## Remaining migration
 
-Responses history and media preprocessing are still implemented by this
-branch. They have **not** been handed over or validated as Shim-owned yet.
+Backend-owned Responses history remains in this branch. Media preprocessing
+has moved to Shim Worker; the pool and all routing call sites have been removed.
+The old media environment variables no longer activate work. Obsolete Python implementations and their standalone tests have also been
+removed from `tokmo/*-inline-*`; the original production commit retains them.
+Typed Chat media blocks and URL objects preserve extension fields such as uuid
+so routing does not change the identity of unchanged history images.
+Kimi string media URLs are expanded to canonical URL objects in Shim; the
+Router no longer has a model-specific fallback parser for this spelling.
 For bindings with Shim-owned history, expand the entire input and send
 `store:false` without `previous_response_id`. Old IDs must stay with their
 original history owner during migration.

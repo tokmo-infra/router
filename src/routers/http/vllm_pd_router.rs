@@ -1,7 +1,6 @@
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::dp_utils;
-use super::kimi_media::MediaPool;
 use super::token_balance::{TokenBalancer, Reservation as TokenReservation};
 use super::logprobs_merge;
 use super::pd_router::PdRouterBase;
@@ -47,7 +46,6 @@ struct MooncakePrefillInfo {
 pub struct VllmPDRouter {
     /// Underlying PD router for most functionality
     pd_router: PdRouterBase,
-    media_pool: Option<MediaPool>,
     response_history: Option<Arc<ResponseHistory>>,
     // Shared by all direct routes; never held across an await.
     decode_admission: parking_lot::Mutex<()>,
@@ -2085,7 +2083,6 @@ impl VllmPDRouter {
         discovery_address: Option<String>,
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
-        let media_pool = MediaPool::from_env().await?;
         let kv_connector = ctx.router_config.kv_connector;
         let response_history = (matches!(kv_connector, KvConnector::Mooncake)
             && ctx.router_config.history_backend == crate::config::HistoryBackend::Memory)
@@ -2118,7 +2115,6 @@ impl VllmPDRouter {
 
             Ok(Self {
                 pd_router,
-                media_pool,
                 response_history,
                 service_registry: Arc::new(service_registry),
                 http_client,
@@ -2217,7 +2213,6 @@ impl VllmPDRouter {
 
             Ok(Self {
                 pd_router,
-                media_pool,
                 response_history,
                 service_registry: Arc::new(service_registry),
                 http_client,
@@ -2374,20 +2369,11 @@ impl RouterTrait for VllmPDRouter {
             self.use_discovery
         );
 
-        let mut request_json = match serde_json::to_value(body) {
+        let request_json = match serde_json::to_value(body) {
             Ok(value) => value,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Serialization error: {e}")).into_response(),
         };
-        let media = if let Some(pool) = self.media_pool.as_ref().filter(|p| p.chat_request(&request_json)) {
-            match pool.prepare(&mut request_json).await {
-                Ok(stats) => Some(stats),
-                Err(response) => return response,
-            }
-        } else {
-            None
-        };
-
-        let mut response = if self.use_discovery {
+        let response = if self.use_discovery {
             self.process_vllm_request(request_json, "/v1/chat/completions", headers).await
         } else {
             // Get prefill and decode workers from worker_registry
@@ -2477,9 +2463,6 @@ impl RouterTrait for VllmPDRouter {
             };
             resp
         };
-        if let (Some(pool), Some(stats)) = (&self.media_pool, media) {
-            pool.add_headers(&mut response, stats);
-        }
         response
     }
 
@@ -2729,19 +2712,8 @@ impl RouterTrait for VllmPDRouter {
         );
 
         let mut request_json = body;
-        let image_pool = self.media_pool.as_ref().filter(|pool| pool.ds_request(&request_json) &&
-            matches!(path, "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens"));
-        // Store normalized Responses inputs so ID continuations reuse the same media bytes.
-        let media = if let Some(pool) = image_pool {
-            match pool.prepare(&mut request_json).await {
-                Ok(stats) => Some(stats),
-                Err(response) => return response,
-            }
-        } else { None };
         if path == "/v1/messages/count_tokens" {
-            let mut response = self.count_message_tokens(headers, request_json).await;
-            if let (Some(pool), Some(stats)) = (image_pool, media) { pool.add_headers(&mut response, stats); }
-            return response;
+            return self.count_message_tokens(headers, request_json).await;
         }
         let turn = match (path, &self.response_history) {
             ("/v1/responses", Some(history)) => match history.prepare(headers, &mut request_json) {
@@ -2751,11 +2723,10 @@ impl RouterTrait for VllmPDRouter {
             _ => None,
         };
         let response = self.forward_pd(headers, path, request_json).await;
-        let mut response = match turn {
+        let response = match turn {
             Some(turn) => turn.finish(response).await,
             None => response,
         };
-        if let (Some(pool), Some(stats)) = (image_pool, media) { pool.add_headers(&mut response, stats); }
         response
     }
 }

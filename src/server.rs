@@ -261,35 +261,6 @@ async fn inference_generate(
         .await
 }
 
-fn kimi_media_shorthand(bytes: &[u8]) -> Option<ChatCompletionRequest> {
-    let mut body: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let model = body.get("model")?.as_str()?.rsplit('/').next()?;
-    if !model.eq_ignore_ascii_case("kimi-k3.1-pro") {
-        return None;
-    }
-    let mut changed = false;
-    for message in body.get_mut("messages")?.as_array_mut()? {
-        if let Some(parts) = message.get_mut("content").and_then(|value| value.as_array_mut()) {
-            for part in parts {
-                let key = match part["type"].as_str() {
-                    Some("image_url") => "image_url",
-                    Some("video_url") => "video_url",
-                    _ => continue,
-                };
-                if let Some(url) = part.get_mut(key).filter(|value| value.is_string()) {
-                    let value = url.take();
-                    *url = json!({ "url": value });
-                    changed = true;
-                }
-            }
-        }
-    }
-    if !changed {
-        return None;
-    }
-    serde_json::from_value(body).ok()
-}
-
 const DS41_BODY_LIMIT: usize = 48 * 1024 * 1024;
 
 fn ds41_body_limit(size: usize, model: Option<&str>) -> Option<Response> {
@@ -329,9 +300,6 @@ async fn v1_chat_completions(
     let body = match Json::<ChatCompletionRequest>::from_request(request, &state).await {
         Ok(Json(body)) => body,
         Err(error @ axum::extract::rejection::JsonRejection::JsonDataError(_)) => {
-            if let Some(body) = kimi_media_shorthand(&bytes) {
-                return state.router.route_chat(Some(&headers), &body, None).await;
-            }
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": {
@@ -1348,24 +1316,6 @@ mod tests {
                 StatusCode::PAYLOAD_TOO_LARGE);
         }
         assert!(ds41_body_limit(DS41_BODY_LIMIT + 1, Some("kimi-k3.1-pro")).is_none());
-    }
-
-    #[test]
-    fn kimi_chat_preserves_media_urls_and_fixed_top_p_on_the_wire() {
-        let mut request = json!({"model": "kimi-k3.1-pro", "top_p": 0.95,
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": "data:image/png;base64,AA=="},
-                {"type": "video_url", "video_url": "data:video/mp4;base64,AA=="}
-            ]}]});
-        let parsed = kimi_media_shorthand(&serde_json::to_vec(&request).unwrap()).unwrap();
-        let forwarded = serde_json::to_value(parsed).unwrap();
-        assert_eq!(forwarded["top_p"], json!(0.95));
-        for (index, key) in [(0, "image_url"), (1, "video_url")] {
-            assert_eq!(forwarded["messages"][0]["content"][index][key]["url"],
-                request["messages"][0]["content"][index][key]);
-        }
-        request["model"] = json!("deepseek-v4.1-flash-1017");
-        assert!(kimi_media_shorthand(&serde_json::to_vec(&request).unwrap()).is_none());
     }
 
     #[tokio::test]

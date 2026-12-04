@@ -323,21 +323,53 @@ pub enum ContentPart {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image_url")]
-    ImageUrl { image_url: ImageUrl },
+    ImageUrl {
+        image_url: ImageUrl,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
+    },
     #[serde(rename = "video_url")]
-    VideoUrl { video_url: VideoUrl },
+    VideoUrl {
+        video_url: VideoUrl,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct VideoUrl {
     pub url: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ImageUrl {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>, // "auto", "low", or "high"
+    pub detail: Option<String>,
+    // Media identity and future processor metadata belong to the effective
+    // Shim/engine contract. Routing must not silently discard these fields.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+#[cfg(test)]
+mod media_forwarding_tests {
+    use super::*;
+
+    #[test]
+    fn media_identity_survives_the_typed_chat_route() {
+        for value in [
+            serde_json::json!({"type":"image_url", "uuid":"old-image", "image_url":{
+                "url":"data:image/png;base64,eA==", "detail":"original", "uuid":"nested-image"}}),
+            serde_json::json!({"type":"video_url", "uuid":"old-video", "video_url":{
+                "url":"data:video/mp4;base64,eA==", "uuid":"nested-video"}}),
+        ] {
+            let part: ContentPart = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(part).unwrap(), value);
+        }
+    }
 }
 
 // ============= Response Format Types =============

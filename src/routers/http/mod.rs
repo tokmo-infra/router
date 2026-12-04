@@ -2,7 +2,6 @@
 
 mod coupled_deepseek;
 pub mod dp_utils;
-mod kimi_media;
 pub mod logprobs_merge;
 pub mod openai_router;
 pub mod pd_router;
