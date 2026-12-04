@@ -97,12 +97,11 @@ async-channel = "2"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 vllm-proto = "0.2"
-# Rust crates in the vLLM tree (not pip). Unpublished on crates.io; Cargo
-# finds the package by name under rust/src/. Override with a path patch
-# to a local checkout if you already have the rust workspace.
-vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.29.0" }
-vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.29.0" }
-vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.29.0" }
+# Rust crates in the vLLM tree (not pip), pinned to the original v0.29.0
+# revision so builds do not depend on a sibling checkout on the author's host.
+vllm-chat = { git = "https://github.com/vllm-project/vllm", rev = "98dff2a81d747d1dba01a47f939f48c3526d4206" }
+vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", rev = "98dff2a81d747d1dba01a47f939f48c3526d4206" }
+vllm-text = { git = "https://github.com/vllm-project/vllm", rev = "98dff2a81d747d1dba01a47f939f48c3526d4206" }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -159,9 +158,3 @@ codegen-units = 1
 [profile.dev-opt]
 inherits = "dev"
 opt-level = 1
-
-# CPU Router build deps: exact upstream git commit from Cargo.lock, archived locally.
-[patch."https://github.com/vllm-project/vllm"]
-vllm-chat = { path = "../vllm-rust-v029/rust/src/chat" }
-vllm-tokenizer = { path = "../vllm-rust-v029/rust/src/tokenizer" }
-vllm-text = { path = "../vllm-rust-v029/rust/src/text" }
