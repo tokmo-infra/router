@@ -76,3 +76,18 @@ The vLLM Rust dependencies use the original v0.29.0 revision
 `98dff2a81d747d1dba01a47f939f48c3526d4206`, with a committed Cargo lockfile.
 They no longer require the author's missing sibling checkout. This changes
 dependency location, not the vLLM version.
+
+## 2026-12-05：迁入线上 Prefill abort 补丁
+
+迁入生产 `xinhao-vllm-router` 的 `3e398203e78601531cd609c2b793af30feedb22f`：
+Prefill 可能返回 HTTP 200，但正文已报告 abort/error/failed/cancelled/canceled。
+此时 KV 已可能被释放，Router 的静态地址和服务发现两条顺序交接路径都必须停止派发 Decode，
+返回 503 / `prefill_aborted`。PD 调度与 KV 就绪检查属于共享 Router；Shim 只投影公开协议错误，
+不复制检查，不自动重放已输出的请求。成功的 length/stop/tool_calls 交接继续保留。
+
+本地两项 Rust 单测通过；10 项 HTTP 回归包含三协议 × 流式/非流式 × 七种故障的 42 次
+拒绝及逐次恢复，故障时仅有 P 调用，恢复时恰有 P→D。该 HTTP 证据覆盖静态地址模式；
+服务发现分支已迁入同一检查，但不把代码覆盖等同于其独立运行验收。
+真实 Rust Shim 联调 51 项通过，含新增 18 项 abort/状态失败/error 正文的拒绝及恢复。
+Shim 对 Chat/Responses 返回 503 / `service_unavailable`，Messages 返回 503 / `api_error`。
+仅本机模拟 P/D，无线上部署变更，也不声称已完成真实 GPU 故障恢复验收。

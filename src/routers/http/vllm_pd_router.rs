@@ -1208,6 +1208,12 @@ impl VllmPDRouter {
             self.stop_profiling(&format!("http://{}", prefill_base_http))
                 .await;
 
+            if let Some(response) = Self::prefill_failure_response(&prefill_json) {
+                RouterMetrics::record_pd_prefill_error(prefill_http);
+                warn!("Prefill ended unsuccessfully; skipping decode for {}", request_id);
+                return Ok(response);
+            }
+
             Some(prefill_json)
         };
 
@@ -1669,6 +1675,12 @@ impl VllmPDRouter {
 
         // Stop profiling on prefill server after its work is done
         self.stop_profiling(&prefill_base_url).await;
+
+        if let Some(response) = Self::prefill_failure_response(&prefill_response_json) {
+            RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+            warn!("Prefill ended unsuccessfully; skipping decode for {}", request_id);
+            return Ok(response);
+        }
 
         // Prefill is complete; decode remains reserved through response EOF.
         if let Some(r) = prefill_token_reservation { r.complete_prefill(&prefill_response_json); }
@@ -2783,6 +2795,25 @@ impl VllmPDRouter {
         }
     }
 
+    // vLLM can acknowledge an aborted request with HTTP 200. Its KV blocks have
+    // already been released, so handing it to decode would wait for missing KV.
+    fn prefill_failure_response(reply: &Value) -> Option<Response> {
+        let failed = |reason: &str| matches!(reason, "abort" | "error" | "failed" | "cancelled" | "canceled");
+        let unsuccessful = reply.get("error").is_some_and(|error| !error.is_null())
+            || reply.get("status").and_then(Value::as_str).is_some_and(failed)
+            || reply.get("choices").and_then(Value::as_array).is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    choice.get("finish_reason").and_then(Value::as_str).is_some_and(failed)
+                })
+            });
+        unsuccessful.then(|| {
+            (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error": {
+                "message": "Prefill was aborted or failed; decode was not started.",
+                "type": "server_error", "code": "prefill_aborted"
+            }}))).into_response()
+        })
+    }
+
     fn forward_prefill_client_error(path: &str, status: reqwest::StatusCode) -> bool {
         matches!(
             path,
@@ -2919,6 +2950,32 @@ impl WorkerManagement for VllmPDRouter {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prefill_failure_blocks_aborted_handoffs() {
+        for reason in ["abort", "error", "failed", "cancelled", "canceled"] {
+            let reply = json!({"choices":[{"finish_reason":"length"},{"finish_reason":reason}],
+                "kv_transfer_params":{"bootstrap_addr":"127.0.0.1:29600"},
+                "usage":{"prompt_tokens":1024,"completion_tokens":1}});
+            assert_eq!(VllmPDRouter::prefill_failure_response(&reply).unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        for reply in [json!({"status":"failed"}), json!({"status":"cancelled"}),
+            json!({"error":{"message":"engine aborted"}})] {
+            assert!(VllmPDRouter::prefill_failure_response(&reply).is_some());
+        }
+    }
+
+    #[test]
+    fn prefill_failure_preserves_successful_handoffs() {
+        for reason in ["length", "stop", "tool_calls"] {
+            let reply = json!({"choices":[{"finish_reason":reason}],"error":null});
+            assert!(VllmPDRouter::prefill_failure_response(&reply).is_none());
+        }
+        for reply in [json!({"status":"completed"}), json!({"status":"incomplete"}),
+            json!({"stop_reason":"max_tokens"})] {
+            assert!(VllmPDRouter::prefill_failure_response(&reply).is_none());
+        }
+    }
 
     #[test]
     fn messages_forwards_prefill_client_errors() {

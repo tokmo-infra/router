@@ -55,6 +55,12 @@ class Worker(BaseHTTPRequestHandler):
         self.server.calls.append(
             (role, self.server.server_port, self.path, body, self.headers)
         )
+        failure = (body.get("metadata") or {}).get("fixture_prefill_failure")
+        if role == "P" and failure:
+            # The real engine can return HTTP 200 even after releasing its KV.
+            self.reply({**failure, "prompt_token_ids": [10, 11],
+                        "kv_transfer_params": {"remote_prefill_cached_tokens": 0}})
+            return
         if self.path == COUNT:
             if not body.get("messages"):
                 self.reply({"error": {"type": "invalid_request_error"}}, 400)
@@ -81,6 +87,7 @@ class Worker(BaseHTTPRequestHandler):
                 "id": f"chatcmpl_{role}_{uuid4().hex}",
                 "object": "chat.completion",
                 "model": body["model"],
+                "prompt_token_ids": [10, 11],
                 "choices": [
                     {
                         "index": 0,
@@ -299,6 +306,30 @@ class MooncakeDialogueTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             with e:
                 return e.code, e.read().decode()
+
+    def test_prefill_failure_never_starts_decode_and_recovers(self):
+        failures = [{"choices": [{"finish_reason": reason}]} for reason in
+                    ("abort", "error", "failed", "cancelled", "canceled")]
+        failures += [{"status": "failed"}, {"error": {"message": "prefill aborted"}}]
+        for path in (CHAT, RESPONSES, MESSAGES):
+            for stream in (False, True):
+                for failure in failures:
+                    with self.subTest(path=path, stream=stream, failure=failure):
+                        body = {"stream": stream}
+                        if path == RESPONSES:
+                            body.update(input="ping", max_output_tokens=16, store=False)
+                        else:
+                            body.update(messages=[user("ping")], max_tokens=16)
+                        start = len(self.calls)
+                        status, reply = self.post(path, {**body, "metadata": {
+                            "fixture_prefill_failure": failure}})
+                        self.assertEqual(status, 503, reply)
+                        self.assertEqual(json.loads(reply)["error"]["code"], "prefill_aborted")
+                        self.assertEqual([c[0] for c in self.calls[start:]], ["P"])
+                        start = len(self.calls)
+                        status, reply = self.post(path, body)
+                        self.assertEqual(status, 200, reply)
+                        self.assertEqual([c[0] for c in self.calls[start:]], ["P", "D"])
 
     def test_responses_chain_and_branch(self):
         start = len(self.calls)
