@@ -29,9 +29,6 @@ pub mod constants {
     /// Top logprobs range for chat completions: 0 to 20
     pub const TOP_LOGPROBS_RANGE: (u32, u32) = (0, 20);
 
-    /// Maximum number of stop sequences allowed
-    pub const MAX_STOP_SEQUENCES: usize = 4;
-
     /// VLLM-specific validation constants
     pub mod vllm {
         /// Min-p range: 0.0 to 1.0 (VLLM extension)
@@ -281,7 +278,9 @@ pub mod utils {
                     }
                 }
                 StringOrArray::Array(arr) => {
-                    validate_max_items(arr, constants::MAX_STOP_SEQUENCES, "stop")?;
+                    // Cardinality is model policy owned by the ingress Shim.
+                    // A universal OpenAI limit of four rejects valid Kimi
+                    // requests (five); vLLM accepts the full stop list.
                     for (i, s) in arr.iter().enumerate() {
                         if s.is_empty() {
                             return Err(ValidationError::InvalidValue {
@@ -840,18 +839,18 @@ mod tests {
     }
 
     #[test]
-    fn test_stop_sequences_limits() {
+    fn test_stop_sequences_cardinality_is_ingress_policy() {
         let request = MockRequest {
             stop: Some(StringOrArray::Array(vec![
                 "stop1".to_string(),
                 "stop2".to_string(),
                 "stop3".to_string(),
                 "stop4".to_string(),
-                "stop5".to_string(), // Too many
+                "stop5".to_string(),
             ])),
             ..Default::default()
         };
-        assert!(request.validate().is_err());
+        assert!(request.validate().is_ok());
     }
 
     #[test]
@@ -1094,7 +1093,7 @@ mod tests {
             ]));
             assert!(request.validate().is_ok());
 
-            // Too many stop sequences (max 4)
+            // The ingress owns model-specific stop list cardinality.
             request.stop = Some(StringOrArray::Array(vec![
                 "stop1".to_string(),
                 "stop2".to_string(),
@@ -1102,7 +1101,7 @@ mod tests {
                 "stop4".to_string(),
                 "stop5".to_string(),
             ]));
-            assert!(request.validate().is_err());
+            assert!(request.validate().is_ok());
 
             // Empty stop sequence should fail
             request.stop = Some(StringOrArray::String("".to_string()));

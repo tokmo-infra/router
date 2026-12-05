@@ -21,6 +21,7 @@ a second policy implementation in the new branch:
 | Kimi Chat stream usage default | Profile-selected `stream_options`, including explicit false or absence |
 | K31/DS media validation and conversion | Canonical media bytes from Shim Worker; no embedded Python/FFmpeg pool or image dependency in the new Router |
 | Responses wrapped tools/choices and abbreviated assistant items | Canonical flat function definitions/choices and item discriminators; Shim handles public conflict errors |
+| Stop-list cardinality | Model-specific limits belong to Shim. The backend Router no longer imposes a universal four-stop limit, which rejected Kimi's valid fifth stop; empty stop strings remain invalid. |
 
 The Router forwards effective values across models. Its internal P leg still
 disables streaming and reduces the generation budget as required for KV
