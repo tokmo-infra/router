@@ -3,11 +3,12 @@
 use serde_json::{json, Value};
 
 /// Use the completed prefill's accounting, before consuming any decode body.
-/// Never infer a write tier from the requested TTL: a hit keeps its original tier.
+/// The request selects an accounting bucket, not a retention policy.
 pub fn attach_kimi_cache_write_headers(
     prefill: Option<&Value>,
     headers: &mut axum::http::HeaderMap,
     status: axum::http::StatusCode,
+    request: &Value,
 ) -> Result<(), &'static str> {
     let Some(prefill) = prefill.filter(|p| {
         p["model"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("kimi-k3.1-pro"))
@@ -20,15 +21,36 @@ pub fn attach_kimi_cache_write_headers(
     for name in NAMES { headers.remove(name); }
     if !status.is_success() { return Ok(()); }
     let mut measured = json!({});
-    attach_mooncake_prefill_usage(prefill, &mut measured)?;
+    attach_mooncake_prefill_usage_for_request(prefill, &mut measured, request)?;
     let tiers = match measured.get("k31_cache_writes") {
         Some(tiers) => [tiers[0].as_u64().unwrap(), tiers[1].as_u64().unwrap()],
         None if measured["remote_prefill_cache_creation_tokens"] == 0 => [0, 0],
-        // Older engines cannot prove a positive per-tier count.
+        // Do not fabricate a count when measured accounting is unavailable.
         None => return Ok(()),
     };
     for (name, value) in NAMES.into_iter().zip(tiers) {
         headers.insert(name, value.to_string().parse().unwrap());
+    }
+    Ok(())
+}
+
+pub fn attach_mooncake_prefill_usage_for_request(
+    prefill: &Value,
+    params: &mut Value,
+    request: &Value,
+) -> Result<(), &'static str> {
+    attach_mooncake_prefill_usage(prefill, params)?;
+    if let Some(created) = params["remote_prefill_cache_creation_tokens"].as_u64() {
+        let ttl = if prefill["type"] == "message" {
+            &request["cache_control"]["ttl"]
+        } else {
+            &request["prompt_cache_options"]["ttl"]
+        };
+        params["k31_cache_writes"] = if ttl == "1h" {
+            json!([0, created])
+        } else {
+            json!([created, 0])
+        };
     }
     Ok(())
 }
@@ -89,20 +111,10 @@ pub fn attach_mooncake_prefill_usage(
         };
         let created = measured.as_u64().ok_or("missing or invalid measured P cache creation")?;
         params["remote_prefill_cache_creation_tokens"] = json!(created);
-        // Reuse only the lease metadata produced with this measured prefill.
-        let transfer = &prefill["kv_transfer_params"];
-        if let Some(limit) = transfer.get("k31_cache_read_limit") {
-            let limit = limit.as_u64().ok_or("invalid Kimi cache read limit")?;
-            let tiers = transfer["k31_cache_writes"].as_array().filter(|v| v.len() == 2)
-                .ok_or("missing Kimi cache write tiers")?;
-            let short = tiers[0].as_u64().ok_or("invalid Kimi 5m cache writes")?;
-            let long = tiers[1].as_u64().ok_or("invalid Kimi 1h cache writes")?;
-            if short.checked_add(long) != Some(created) {
-                return Err("Kimi cache write tiers disagree with measured total");
-            }
-            params["k31_cache_read_limit"] = json!(limit);
-            params["k31_cache_writes"] = json!([short, long]);
-        }
+        // TTL is disabled. Neither stale lease limits nor lease write tiers
+        // may constrain D. The request-aware wrapper only classifies writes.
+        params.as_object_mut().unwrap().remove("k31_cache_read_limit");
+        params["k31_cache_writes"] = json!([created, 0]);
     }
     params["remote_prefill_cached_tokens"] = json!(cached);
     Ok(())
@@ -112,26 +124,27 @@ pub fn attach_mooncake_prefill_usage(
 mod tests {
     use super::*;
     #[test]
-    fn cache_headers_require_measured_tiers_and_ignore_decode_counters() {
+    fn cache_headers_classify_measured_writes_without_enforcing_ttl() {
         use axum::http::{HeaderMap, StatusCode};
         let mut reply = json!({"model":"kimi-k3.1-pro", "object":"response",
             "usage":{"input_tokens":8192,"input_tokens_details":{
                 "cached_tokens":0,"cache_write_tokens":4096}}});
         let mut headers = HeaderMap::new();
         headers.insert("msh-usage-cache-write-tokens-5m", "999".parse().unwrap());
-        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::OK).unwrap();
-        assert!(headers.is_empty());
+        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::OK, &json!({})).unwrap();
+        assert_eq!(headers["msh-usage-cache-write-tokens-5m"], "4096");
+        assert_eq!(headers["msh-usage-cache-write-tokens-1h"], "0");
         reply["kv_transfer_params"] = json!({"k31_cache_read_limit":0,"k31_cache_writes":[0,4096]});
-        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::OK).unwrap();
+        let request = json!({"prompt_cache_options":{"mode":"implicit","ttl":"1h"}});
+        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::OK, &request).unwrap();
         assert_eq!(headers["msh-usage-cache-write-tokens-5m"], "0");
         assert_eq!(headers["msh-usage-cache-write-tokens-1h"], "4096");
-        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::BAD_REQUEST).unwrap();
+        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::BAD_REQUEST, &request).unwrap();
         assert!(headers.is_empty());
-        for tiers in [json!([0,4095]),json!([-1,4097]),json!([true,4096]),json!([0,"4096"])] {
-            reply["kv_transfer_params"]["k31_cache_writes"] = tiers;
-            assert!(attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::OK).is_err());
-            assert!(headers.is_empty());
-        }
+        reply["usage"]["input_tokens_details"]["cache_write_tokens"] = json!(0);
+        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::OK, &request).unwrap();
+        assert_eq!(headers["msh-usage-cache-write-tokens-5m"], "0");
+        assert_eq!(headers["msh-usage-cache-write-tokens-1h"], "0");
     }
     fn response(cached: Value) -> Value {
         json!({"usage":{"prompt_tokens":80000,"prompt_tokens_details":{"cached_tokens":cached}}})
@@ -155,16 +168,19 @@ mod tests {
         assert_eq!(p,json!({"transfer_id":"abc","remote_engine_id":"P0","remote_prefill_cached_tokens":0}));
     }
     #[test]
-    fn carries_kimi_lease_bound_and_rejects_inconsistent_counters() {
+    fn accounting_drops_lease_bounds_and_uses_only_measured_total() {
         let mut reply = json!({"model":"kimi-k3.1-pro","usage":{"prompt_tokens":8193,
             "prompt_tokens_details":{"cached_tokens":4096,"cache_write_tokens":4096}},
             "kv_transfer_params":{"k31_cache_read_limit":4096,"k31_cache_writes":[0,4096]}});
         let mut transfer = json!({});
         attach_mooncake_prefill_usage(&reply, &mut transfer).unwrap();
-        assert_eq!(transfer["k31_cache_read_limit"], 4096);
-        assert_eq!(transfer["k31_cache_writes"], json!([0,4096]));
+        assert!(transfer.get("k31_cache_read_limit").is_none());
+        assert_eq!(transfer["k31_cache_writes"], json!([4096,0]));
         reply["kv_transfer_params"]["k31_cache_writes"] = json!([4096,4096]);
-        assert!(attach_mooncake_prefill_usage(&reply, &mut json!({})).is_err());
+        attach_mooncake_prefill_usage_for_request(&reply, &mut transfer,
+            &json!({"prompt_cache_options":{"ttl":"1h"}})).unwrap();
+        assert_eq!(transfer["k31_cache_writes"], json!([0,4096]));
+        assert!(transfer.get("k31_cache_read_limit").is_none());
     }
     #[test]
     fn forwards_verified_cache_creation_from_opted_in_prefills() {
@@ -177,6 +193,8 @@ mod tests {
             let mut params = json!({});
             attach_mooncake_prefill_usage(&reply, &mut params).unwrap();
             assert_eq!(params["remote_prefill_cache_creation_tokens"], 56);
+            assert_eq!(params["k31_cache_writes"], json!([56, 0]));
+            assert!(params.get("k31_cache_read_limit").is_none());
             reply["model"] = json!("deepseek-v4.1-flash");
             let mut ds = json!({});
             attach_mooncake_prefill_usage(&reply, &mut ds).unwrap();

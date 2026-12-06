@@ -310,7 +310,7 @@ class MooncakeDialogueTest(unittest.TestCase):
         names = ["Msh-Usage-Cache-Write-Tokens-5m", "Msh-Usage-Cache-Write-Tokens-1h"]
         for path in (CHAT, RESPONSES, MESSAGES):
             for stream in (False, True):
-                for tiers in ([3, 0], [0, 3], [0, 0]):
+                for tiers in ([3, 0], [0, 3], [0, 0], None):
                     with self.subTest(path=path, stream=stream, tiers=tiers):
                         body = {
                             "model": "kimi-k3.1-pro", "stream": stream,
@@ -320,6 +320,12 @@ class MooncakeDialogueTest(unittest.TestCase):
                             body.update(input="ping", max_output_tokens=8, store=False)
                         else:
                             body.update(messages=[user("ping")], max_tokens=8)
+                        if tiers is None:
+                            # TTL selects a counter only; P has no lease metadata.
+                            key = "cache_control" if path == MESSAGES else "prompt_cache_options"
+                            body[key] = ({"type": "ephemeral", "ttl": "1h"}
+                                         if path == MESSAGES else {"mode": "implicit", "ttl": "1h"})
+                        start = len(self.calls)
                         request = urllib.request.Request(self.url + path, json.dumps(body).encode(),
                             {"Content-Type": "application/json"})
                         for server in self.servers:
@@ -328,10 +334,14 @@ class MooncakeDialogueTest(unittest.TestCase):
                             with self.http.open(request, timeout=3) as response:
                                 self.assertEqual(response.status, 200)
                                 self.assertEqual([response.headers.get(name) for name in names],
-                                                 [str(value) for value in tiers])
+                                                 [str(value) for value in ([sum(tiers), 0] if tiers is not None else [0, 3])])
                                 for server in self.servers:
                                     server.release_body.set()
                                 self.assertIn(b"OK", response.read())
+                                transfer = self.calls[start + 1][3]["kv_transfer_params"]
+                                self.assertEqual(transfer["k31_cache_writes"],
+                                                 [sum(tiers), 0] if tiers is not None else [0, 3])
+                                self.assertNotIn("k31_cache_read_limit", transfer)
                         finally:
                             for server in self.servers:
                                 server.release_body.set()

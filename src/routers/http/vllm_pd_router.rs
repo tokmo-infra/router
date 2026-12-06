@@ -373,6 +373,7 @@ impl VllmPDRouter {
         transfer_id: Option<&str>,
         prefill_dp_rank: Option<u32>,
         request_id: Option<&str>,
+        original_request: &Value,
     ) -> Option<Value> {
         match self.kv_connector {
             KvConnector::Mooncake => {
@@ -407,7 +408,7 @@ impl VllmPDRouter {
                     warn!("Mooncake PD requires measured P-side cache usage");
                     return None;
                 };
-                if let Err(error) = super::pd_usage::attach_mooncake_prefill_usage(prefill, &mut params) {
+                if let Err(error) = super::pd_usage::attach_mooncake_prefill_usage_for_request(prefill, &mut params, original_request) {
                     warn!("Refusing unverified Mooncake PD billing usage: {}", error);
                     return None;
                 }
@@ -954,6 +955,7 @@ impl VllmPDRouter {
         start_time: Instant,
         is_streaming: bool,
         needs_logprobs: bool,
+        original_request: &Value,
     ) -> Result<Response, String> {
         debug!(
             "Decode server responded with status: {}",
@@ -979,7 +981,7 @@ impl VllmPDRouter {
             let status = decode_response.status();
             let mut resp_headers = decode_response.headers().clone();
             super::pd_usage::attach_kimi_cache_write_headers(
-                prefill_response_json, &mut resp_headers, status,
+                prefill_response_json, &mut resp_headers, status, original_request,
             ).map_err(str::to_owned)?;
             let decode_body = decode_response
                 .bytes()
@@ -1022,7 +1024,7 @@ impl VllmPDRouter {
             let mut decode_headers =
                 header_utils::preserve_response_headers(decode_response.headers());
             super::pd_usage::attach_kimi_cache_write_headers(
-                prefill_response_json, &mut decode_headers, status,
+                prefill_response_json, &mut decode_headers, status, original_request,
             ).map_err(str::to_owned)?;
             decode_headers.remove(axum::http::header::CONTENT_LENGTH);
             for (name, value) in decode_headers.iter() {
@@ -1040,7 +1042,7 @@ impl VllmPDRouter {
         // Non-streaming, no logprobs: read entire body
         let mut decode_headers = decode_response.headers().clone();
         super::pd_usage::attach_kimi_cache_write_headers(
-            prefill_response_json, &mut decode_headers, status,
+            prefill_response_json, &mut decode_headers, status, original_request,
         ).map_err(str::to_owned)?;
         let body = decode_response
             .bytes()
@@ -1235,6 +1237,7 @@ impl VllmPDRouter {
                 transfer_id.as_deref(),
                 prefill_dp_rank.map(|r| r as u32),
                 Some(&request_id),
+                &request_json,
             )
         {
             if Self::reuse_prefill_prompt_ids(path) {
@@ -1423,6 +1426,7 @@ impl VllmPDRouter {
                     start_time,
                     is_streaming,
                     needs_logprobs,
+                    &decode_request,
                 )
                 .await;
         }
@@ -1464,6 +1468,7 @@ impl VllmPDRouter {
             start_time,
             is_streaming,
             needs_logprobs,
+            &decode_request,
         )
         .await
     }
@@ -1706,6 +1711,7 @@ impl VllmPDRouter {
                 transfer_id.as_deref(),
                 prefill_dp_rank.map(|r| r as u32),
                 Some(&request_id),
+                &original_request,
             )
         {
             if Self::reuse_prefill_prompt_ids(path) {
@@ -1807,7 +1813,7 @@ impl VllmPDRouter {
         let status = decode_response.status();
         let mut headers = decode_response.headers().clone();
         super::pd_usage::attach_kimi_cache_write_headers(
-            Some(&prefill_response_json), &mut headers, status,
+            Some(&prefill_response_json), &mut headers, status, &original_request,
         ).map_err(|message| PDRouterError::NetworkError { message: message.into() })?;
 
         info!("📥 Decode response status: {}", status);
@@ -2092,6 +2098,7 @@ impl VllmPDRouter {
             start_time,
             is_streaming,
             needs_logprobs,
+            &decode_request,
         )
         .await
         .map_err(|message| PDRouterError::NetworkError { message })
