@@ -2,6 +2,37 @@
 //! remote_prefill_cached_tokens protocol. This changes no KV data or routing.
 use serde_json::{json, Value};
 
+/// Use the completed prefill's accounting, before consuming any decode body.
+/// Never infer a write tier from the requested TTL: a hit keeps its original tier.
+pub fn attach_kimi_cache_write_headers(
+    prefill: Option<&Value>,
+    headers: &mut axum::http::HeaderMap,
+    status: axum::http::StatusCode,
+) -> Result<(), &'static str> {
+    let Some(prefill) = prefill.filter(|p| {
+        p["model"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("kimi-k3.1-pro"))
+    }) else { return Ok(()); };
+    const NAMES: [&str; 2] = [
+        "msh-usage-cache-write-tokens-5m",
+        "msh-usage-cache-write-tokens-1h",
+    ];
+    // Decode may have its own physical writes; the public count belongs to P.
+    for name in NAMES { headers.remove(name); }
+    if !status.is_success() { return Ok(()); }
+    let mut measured = json!({});
+    attach_mooncake_prefill_usage(prefill, &mut measured)?;
+    let tiers = match measured.get("k31_cache_writes") {
+        Some(tiers) => [tiers[0].as_u64().unwrap(), tiers[1].as_u64().unwrap()],
+        None if measured["remote_prefill_cache_creation_tokens"] == 0 => [0, 0],
+        // Older engines cannot prove a positive per-tier count.
+        None => return Ok(()),
+    };
+    for (name, value) in NAMES.into_iter().zip(tiers) {
+        headers.insert(name, value.to_string().parse().unwrap());
+    }
+    Ok(())
+}
+
 pub fn attach_mooncake_prefill_usage(
     prefill: &Value,
     params: &mut Value,
@@ -66,8 +97,8 @@ pub fn attach_mooncake_prefill_usage(
                 .ok_or("missing Kimi cache write tiers")?;
             let short = tiers[0].as_u64().ok_or("invalid Kimi 5m cache writes")?;
             let long = tiers[1].as_u64().ok_or("invalid Kimi 1h cache writes")?;
-            if short.checked_add(long).is_none_or(|total| total > created) {
-                return Err("Kimi cache write tiers exceed measured total");
+            if short.checked_add(long) != Some(created) {
+                return Err("Kimi cache write tiers disagree with measured total");
             }
             params["k31_cache_read_limit"] = json!(limit);
             params["k31_cache_writes"] = json!([short, long]);
@@ -80,6 +111,28 @@ pub fn attach_mooncake_prefill_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_headers_require_measured_tiers_and_ignore_decode_counters() {
+        use axum::http::{HeaderMap, StatusCode};
+        let mut reply = json!({"model":"kimi-k3.1-pro", "object":"response",
+            "usage":{"input_tokens":8192,"input_tokens_details":{
+                "cached_tokens":0,"cache_write_tokens":4096}}});
+        let mut headers = HeaderMap::new();
+        headers.insert("msh-usage-cache-write-tokens-5m", "999".parse().unwrap());
+        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::OK).unwrap();
+        assert!(headers.is_empty());
+        reply["kv_transfer_params"] = json!({"k31_cache_read_limit":0,"k31_cache_writes":[0,4096]});
+        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::OK).unwrap();
+        assert_eq!(headers["msh-usage-cache-write-tokens-5m"], "0");
+        assert_eq!(headers["msh-usage-cache-write-tokens-1h"], "4096");
+        attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::BAD_REQUEST).unwrap();
+        assert!(headers.is_empty());
+        for tiers in [json!([0,4095]),json!([-1,4097]),json!([true,4096]),json!([0,"4096"])] {
+            reply["kv_transfer_params"]["k31_cache_writes"] = tiers;
+            assert!(attach_kimi_cache_write_headers(Some(&reply), &mut headers, StatusCode::OK).is_err());
+            assert!(headers.is_empty());
+        }
+    }
     fn response(cached: Value) -> Value {
         json!({"usage":{"prompt_tokens":80000,"prompt_tokens_details":{"cached_tokens":cached}}})
     }

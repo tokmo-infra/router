@@ -977,7 +977,10 @@ impl VllmPDRouter {
             debug!("Logprobs requested and non-streaming - merging prefill and decode logprobs");
 
             let status = decode_response.status();
-            let resp_headers = decode_response.headers().clone();
+            let mut resp_headers = decode_response.headers().clone();
+            super::pd_usage::attach_kimi_cache_write_headers(
+                prefill_response_json, &mut resp_headers, status,
+            ).map_err(str::to_owned)?;
             let decode_body = decode_response
                 .bytes()
                 .await
@@ -1018,6 +1021,9 @@ impl VllmPDRouter {
             let mut response_builder = axum::http::Response::builder().status(status);
             let mut decode_headers =
                 header_utils::preserve_response_headers(decode_response.headers());
+            super::pd_usage::attach_kimi_cache_write_headers(
+                prefill_response_json, &mut decode_headers, status,
+            ).map_err(str::to_owned)?;
             decode_headers.remove(axum::http::header::CONTENT_LENGTH);
             for (name, value) in decode_headers.iter() {
                 response_builder = response_builder.header(name, value);
@@ -1032,7 +1038,10 @@ impl VllmPDRouter {
         }
 
         // Non-streaming, no logprobs: read entire body
-        let decode_headers = decode_response.headers().clone();
+        let mut decode_headers = decode_response.headers().clone();
+        super::pd_usage::attach_kimi_cache_write_headers(
+            prefill_response_json, &mut decode_headers, status,
+        ).map_err(str::to_owned)?;
         let body = decode_response
             .bytes()
             .await
@@ -1796,7 +1805,10 @@ impl VllmPDRouter {
 
 
         let status = decode_response.status();
-        let headers = decode_response.headers().clone();
+        let mut headers = decode_response.headers().clone();
+        super::pd_usage::attach_kimi_cache_write_headers(
+            Some(&prefill_response_json), &mut headers, status,
+        ).map_err(|message| PDRouterError::NetworkError { message: message.into() })?;
 
         info!("📥 Decode response status: {}", status);
         info!("📥 Decode response headers: {:?}", headers);

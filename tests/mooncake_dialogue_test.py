@@ -192,6 +192,23 @@ class Worker(BaseHTTPRequestHandler):
                     {"type": "response.completed", "response": response},
                 ),
             ]
+        tiers = (body.get("metadata") or {}).get("fixture_cache_writes")
+        if tiers is not None:
+            written = sum(tiers)
+            usage = response["usage"]
+            if self.path == MESSAGES:
+                usage["input_tokens"] = 25 - 17 - written
+                usage["cache_creation_input_tokens"] = written
+                usage["cache_creation"] = {
+                    "ephemeral_5m_input_tokens": tiers[0],
+                    "ephemeral_1h_input_tokens": tiers[1],
+                }
+            else:
+                details = "input_tokens_details" if self.path == RESPONSES else "prompt_tokens_details"
+                usage[details]["cache_write_tokens"] = written
+            response["kv_transfer_params"] = {
+                "k31_cache_read_limit": 17, "k31_cache_writes": tiers,
+            }
         if not body.get("stream"):
             self.reply(response)
             return
@@ -204,6 +221,8 @@ class Worker(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if role == "D" and (body.get("metadata") or {}).get("fixture_hold_body"):
+            self.server.release_body.wait(timeout=5)
         for i in range(0, len(raw), 19):
             self.wfile.write(raw[i : i + 19])
             self.wfile.flush()
@@ -216,6 +235,7 @@ class MooncakeDialogueTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.calls = []
+        cls.servers = []
         args = [
             os.environ["VLLM_ROUTER_BINARY"],
             "--vllm-pd-disaggregation",
@@ -234,6 +254,8 @@ class MooncakeDialogueTest(unittest.TestCase):
         for role in ("P", "P", "D", "D"):
             srv = ThreadingHTTPServer(("127.0.0.1", 0), Worker)
             srv.role, srv.calls = role, cls.calls
+            srv.release_body = threading.Event()
+            cls.servers.append(srv)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             cls.addClassCleanup(srv.server_close)
             cls.addClassCleanup(srv.shutdown)
@@ -283,6 +305,36 @@ class MooncakeDialogueTest(unittest.TestCase):
                 pass
             time.sleep(0.1)
         raise RuntimeError("Local workers did not become ready")
+
+    def test_kimi_cache_headers_are_measured_and_available_before_stream_body(self):
+        names = ["Msh-Usage-Cache-Write-Tokens-5m", "Msh-Usage-Cache-Write-Tokens-1h"]
+        for path in (CHAT, RESPONSES, MESSAGES):
+            for stream in (False, True):
+                for tiers in ([3, 0], [0, 3], [0, 0]):
+                    with self.subTest(path=path, stream=stream, tiers=tiers):
+                        body = {
+                            "model": "kimi-k3.1-pro", "stream": stream,
+                            "metadata": {"fixture_cache_writes": tiers, "fixture_hold_body": stream},
+                        }
+                        if path == RESPONSES:
+                            body.update(input="ping", max_output_tokens=8, store=False)
+                        else:
+                            body.update(messages=[user("ping")], max_tokens=8)
+                        request = urllib.request.Request(self.url + path, json.dumps(body).encode(),
+                            {"Content-Type": "application/json"})
+                        for server in self.servers:
+                            server.release_body.clear()
+                        try:
+                            with self.http.open(request, timeout=3) as response:
+                                self.assertEqual(response.status, 200)
+                                self.assertEqual([response.headers.get(name) for name in names],
+                                                 [str(value) for value in tiers])
+                                for server in self.servers:
+                                    server.release_body.set()
+                                self.assertIn(b"OK", response.read())
+                        finally:
+                            for server in self.servers:
+                                server.release_body.set()
 
     def post(self, path, body, key="tenant-a"):
         req = urllib.request.Request(
