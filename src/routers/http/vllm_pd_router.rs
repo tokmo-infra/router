@@ -503,28 +503,61 @@ impl VllmPDRouter {
                 .map(|info| info.bootstrap_addr.clone())
         })?;
         let rank = dp_rank.unwrap_or(0);
-        let result = async {
-            let data: Value = self.http_client
-                .get(format!("{bootstrap_addr}/query"))
-                .timeout(std::time::Duration::from_secs(2))
-                .send().await?.error_for_status()?.json().await?;
-            Ok::<_, reqwest::Error>(data)
-        }.await;
-        match result {
-            Ok(data) => match data.get(rank.to_string())
-                .and_then(|entry| entry.get("engine_id"))
-                .and_then(Value::as_str).filter(|id| !id.is_empty()) {
-                Some(engine_id) => Some((bootstrap_addr, engine_id.to_owned())),
-                None => {
-                    warn!("Mooncake bootstrap {} has no engine ID for DP rank {}", bootstrap_addr, rank);
-                    None
+        let started = tokio::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(2);
+        let retry_delay = std::time::Duration::from_millis(20);
+        for attempt in 1..=2 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                warn!("Mooncake bootstrap {} exhausted its total query deadline", bootstrap_addr);
+                return None;
+            }
+            let result = async {
+                let data: Value = self.http_client
+                    .get(format!("{bootstrap_addr}/query"))
+                    .timeout(remaining)
+                    .send().await?.error_for_status()?.json().await?;
+                Ok::<_, reqwest::Error>(data)
+            }.await;
+            match result {
+                Ok(data) => {
+                    return match data.get(rank.to_string())
+                        .and_then(|entry| entry.get("engine_id"))
+                        .and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                        Some(engine_id) => Some((bootstrap_addr, engine_id.to_owned())),
+                        None => {
+                            warn!("Mooncake bootstrap {} has no engine ID for DP rank {}", bootstrap_addr, rank);
+                            None
+                        }
+                    };
                 }
-            },
-            Err(error) => {
-                warn!("Cannot resolve current Mooncake identity at {}: {}", bootstrap_addr, error);
-                None
+                Err(error) => {
+                    // A pooled HTTP/1 connection can close while this read-only
+                    // GET is being sent. Hyper only retries unstarted requests.
+                    // Retry this query once, never the already completed P work.
+                    // Status/JSON/identity errors and expired deadlines remain
+                    // failures; no cached engine ID is used as a fallback.
+                    let retry = attempt == 1
+                        && (error.is_connect() || error.is_request())
+                        && !error.is_timeout()
+                        && deadline.saturating_duration_since(tokio::time::Instant::now()) > retry_delay;
+                    warn!(
+                        attempt,
+                        retry,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Cannot resolve current Mooncake identity at {}: {}",
+                        bootstrap_addr,
+                        error_chain(&error)
+                    );
+                    if !retry {
+                        return None;
+                    }
+                    metrics::counter!("vllm_router_mooncake_bootstrap_retries_total").increment(1);
+                    tokio::time::sleep(retry_delay).await;
+                }
             }
         }
+        None
     }
 
     fn is_nixl_push_mode(kvt: &Value) -> bool {

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import socket
 import statistics
+import struct
 import subprocess
 import threading
 import time
@@ -33,7 +34,8 @@ def main():
     cached = 120000
     published, handoffs, errors, ranks = {}, [], [], set()
     lock = threading.Lock()
-    bootstrap = {'generation': 0, 'failure': None}
+    bootstrap = {'generation': 0, 'failure': None, 'failure_calls': 0}
+    counts = {'query': 0, 'P': 0, 'D': 0}
     responses = {}
     for bad in (False, True):
         responses[bad] = json.dumps({
@@ -63,11 +65,35 @@ def main():
             if self.path == '/query':
                 with lock:
                     generation, failure = bootstrap['generation'], bootstrap['failure']
+                    counts['query'] += 1
+                    bootstrap['failure_calls'] += 1
+                    failure_call = bootstrap['failure_calls']
+                if (failure in ('fin-always', 'rst-always') or
+                        failure in ('fin-once', 'rst-once', 'fin-then-timeout') and failure_call == 1):
+                    if failure == 'fin-then-timeout':
+                        time.sleep(1.2)
+                    self.close_connection = True
+                    if failure.startswith('rst'):
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                                   struct.pack('ii', 1, 0))
+                    else:
+                        self.connection.shutdown(socket.SHUT_WR)
+                    self.connection.close()
+                    return
                 if failure == 'http':
                     self.reply(b'{}', status=503)
                     return
-                if failure == 'timeout':
+                if failure in ('timeout', 'fin-then-timeout'):
                     time.sleep(3)
+                if failure == 'truncated-body':
+                    self.send_response(200)
+                    self.send_header('Content-Length', '100')
+                    self.end_headers()
+                    self.wfile.write(b'{')
+                    self.wfile.flush()
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_WR)
+                    return
                 body = json.dumps({str(i): {'engine_id': f'engine-{i}-g{generation}'}
                                    for i in range(2)}).encode()
                 if failure == 'missing-rank':
@@ -92,6 +118,8 @@ def main():
             try:
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 request_id = self.headers['X-Request-Id']
+                with lock:
+                    counts[self.server.role] += 1
                 if self.server.role == 'P':
                     assert body['stream'] is False
                     assert body['max_tokens'] == 1
@@ -195,6 +223,8 @@ def main():
 
             # Keep the HTTP address and Router process unchanged while P restarts.
             # D rejects a startup-cached engine ID even though P's health is OK.
+            with lock:
+                healthy_counts = counts.copy()
             split = max(1, args.requests // 2)
             for generation, cases in [(0, range(split)), (1, range(split, args.requests))]:
                 with lock:
@@ -204,6 +234,9 @@ def main():
             assert not errors, errors
             assert len(handoffs) == args.requests
             assert ranks == {'0', '1'}, ranks
+            with lock:
+                healthy_delta = {key: counts[key] - healthy_counts[key] for key in counts}
+            assert healthy_delta == {'query': args.requests, 'P': args.requests, 'D': args.requests}, healthy_delta
             try:
                 call('invalid-ids')
             except urllib.error.HTTPError as error:
@@ -212,22 +245,40 @@ def main():
                 raise AssertionError('Corrupt token IDs must fail before D dispatch')
             assert len(handoffs) == args.requests
             bootstrap_failures = {}
-            for failure in ['http', 'missing-rank', 'empty-id', 'invalid-json', 'timeout']:
+            bootstrap_recoveries = {}
+            expected_handoffs = args.requests
+            for failure in ['fin-once', 'rst-once', 'fin-always', 'rst-always',
+                            'http', 'missing-rank', 'empty-id', 'invalid-json',
+                            'truncated-body', 'timeout', 'fin-then-timeout']:
                 with lock:
                     bootstrap['failure'] = failure
+                    bootstrap['failure_calls'] = 0
+                    before_counts = counts.copy()
+                recovers = failure in ('fin-once', 'rst-once')
                 before = time.monotonic()
                 try:
                     call('bootstrap-failure')
                 except urllib.error.HTTPError as error:
-                    assert error.code == 500
+                    assert not recovers and error.code == 500, (failure, error.code)
                 else:
-                    raise AssertionError(f'{failure}: stale or wrong-rank identity reached D')
+                    assert recovers, f'{failure}: stale or wrong-rank identity reached D'
+                    expected_handoffs += 1
                 elapsed = time.monotonic() - before
-                assert elapsed < 5, (failure, elapsed)
-                assert len(handoffs) == args.requests
-                bootstrap_failures[failure] = elapsed
+                assert elapsed < 2.7, (failure, elapsed)
+                if failure in ('timeout', 'fin-then-timeout'):
+                    assert elapsed >= 1.8, (failure, elapsed)
+                assert len(handoffs) == expected_handoffs
+                with lock:
+                    delta = {key: counts[key] - before_counts[key] for key in counts}
+                expected_queries = 2 if failure.startswith(('fin-', 'rst-')) else 1
+                assert delta == {'query': expected_queries, 'P': 1, 'D': int(recovers)}, (failure, delta)
+                (bootstrap_recoveries if recovers else bootstrap_failures)[failure] = {
+                    'elapsed_s': elapsed, 'calls': delta}
             with lock:
                 bootstrap['failure'] = None
+            # The process remains healthy after both transient and terminal errors.
+            call('after-bootstrap-errors')
+            assert len(handoffs) == expected_handoffs + 1
             ordered = sorted(handoffs)
             report.update(passed=True, elapsed_s=time.monotonic() - started,
                           handoff_publish_to_D_mean_s=statistics.fmean(handoffs),
@@ -235,6 +286,8 @@ def main():
                           handoff_publish_to_D_max_s=ordered[-1],
                           engine_ranks=sorted(ranks), invalid_ids_rejected=True,
                           prefill_restart_without_router_restart=True,
+                          healthy_request_calls=healthy_delta,
+                          bootstrap_transient_failures_recovered=bootstrap_recoveries,
                           bootstrap_failures_rejected_before_decode=bootstrap_failures,
                           backend_errors=errors,
                           timing_note='Fake P publish start to D HTTP handler entry; includes HTTP transport, not production TTFT')
