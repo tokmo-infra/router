@@ -34,11 +34,10 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-/// Mooncake prefill bootstrap info (engine_id per dp_rank)
+/// Configured Mooncake bootstrap address; engine IDs change on P restart.
 #[derive(Debug, Clone)]
 struct MooncakePrefillInfo {
     bootstrap_addr: String,
-    dp_engine_ids: HashMap<usize, String>,
 }
 
 /// vLLM PD Router that extends PdRouterBase with vLLM-specific request handling
@@ -70,8 +69,8 @@ pub struct VllmPDRouter {
     prefill_dp_round_robin: Arc<AtomicUsize>,
     /// KV connector type
     kv_connector: KvConnector,
-    /// Populated before the router is published and immutable during requests.
-    /// Do not serialize P->D handoffs through an async mutex for this lookup.
+    /// Configured bootstrap addresses retained for requests draining a removed P.
+    /// Engine identities must be resolved after prefill, never cached at startup.
     mooncake_prefill_info: HashMap<String, MooncakePrefillInfo>,
     /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
@@ -366,7 +365,7 @@ impl VllmPDRouter {
 
     /// Build decode kv_transfer_params for all connectors. Returns `None` if params cannot be
     /// determined (e.g. Mooncake bootstrap info missing, or no kv_transfer_params in prefill response).
-    fn build_decode_kv_transfer_params(
+    async fn build_decode_kv_transfer_params(
         &self,
         prefill_url: &str,
         prefill_response_json: Option<&Value>,
@@ -392,6 +391,7 @@ impl VllmPDRouter {
                 }
                 let Some((bootstrap_addr, engine_id)) = self
                     .get_mooncake_info(prefill_url, prefill_dp_rank.map(|r| r as usize))
+                    .await
                 else {
                     warn!(
                         "No Mooncake bootstrap info for prefill {}, decode will proceed without kv_transfer_params",
@@ -479,24 +479,52 @@ impl VllmPDRouter {
         })
     }
 
-    /// Look up Mooncake prefill info for a given prefill URL and dp_rank
-    fn get_mooncake_info(
+    /// Resolve the current P incarnation after it has produced this request's KV.
+    /// A P restart changes both its engine ID and ZMQ worker ports. Reusing the
+    /// startup ID makes D connect to dead ports and pins P's KV until timeout.
+    /// Keep lookups concurrent and bounded; never fall back to a stale identity.
+    async fn get_mooncake_info(
         &self,
         prefill_url: &str,
         dp_rank: Option<usize>,
     ) -> Option<(String, String)> {
-        let info = &self.mooncake_prefill_info;
-        if let Some(prefill_info) = info.get(prefill_url) {
-            let rank = dp_rank.unwrap_or(0);
-            if let Some(engine_id) = prefill_info.dp_engine_ids.get(&rank) {
-                return Some((prefill_info.bootstrap_addr.clone(), engine_id.clone()));
-            }
-            // Fallback: use first available engine_id
-            if let Some(engine_id) = prefill_info.dp_engine_ids.values().next() {
-                return Some((prefill_info.bootstrap_addr.clone(), engine_id.clone()));
+        let registered_addr = self.pd_router.worker_registry.get_prefill_workers()
+            .iter().find(|worker| worker.base_url() == prefill_url)
+            .and_then(|worker| {
+                let WorkerType::Prefill { bootstrap_port } = worker.worker_type() else {
+                    return None;
+                };
+                let mut url = url::Url::parse(prefill_url).ok()?;
+                url.set_port(Some(bootstrap_port.unwrap_or(8998))).ok()?;
+                Some(url.as_str().trim_end_matches('/').to_owned())
+            });
+        let bootstrap_addr = registered_addr.or_else(|| {
+            self.mooncake_prefill_info.get(prefill_url)
+                .map(|info| info.bootstrap_addr.clone())
+        })?;
+        let rank = dp_rank.unwrap_or(0);
+        let result = async {
+            let data: Value = self.http_client
+                .get(format!("{bootstrap_addr}/query"))
+                .timeout(std::time::Duration::from_secs(2))
+                .send().await?.error_for_status()?.json().await?;
+            Ok::<_, reqwest::Error>(data)
+        }.await;
+        match result {
+            Ok(data) => match data.get(rank.to_string())
+                .and_then(|entry| entry.get("engine_id"))
+                .and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                Some(engine_id) => Some((bootstrap_addr, engine_id.to_owned())),
+                None => {
+                    warn!("Mooncake bootstrap {} has no engine ID for DP rank {}", bootstrap_addr, rank);
+                    None
+                }
+            },
+            Err(error) => {
+                warn!("Cannot resolve current Mooncake identity at {}: {}", bootstrap_addr, error);
+                None
             }
         }
-        None
     }
 
     fn is_nixl_push_mode(kvt: &Value) -> bool {
@@ -1239,6 +1267,7 @@ impl VllmPDRouter {
                 Some(&request_id),
                 &request_json,
             )
+            .await
         {
             if Self::reuse_prefill_prompt_ids(path) {
                 Self::attach_prefill_prompt_ids(
@@ -1713,6 +1742,7 @@ impl VllmPDRouter {
                 Some(&request_id),
                 &original_request,
             )
+            .await
         {
             if Self::reuse_prefill_prompt_ids(path) {
                 Self::attach_prefill_prompt_ids(&prefill_response_json, &mut params)
@@ -2229,7 +2259,6 @@ impl VllmPDRouter {
                                 base_url,
                                 MooncakePrefillInfo {
                                     bootstrap_addr,
-                                    dp_engine_ids,
                                 },
                             );
                         }

@@ -28,11 +28,12 @@ def main():
     args = parser.parse_args()
     output = Path(args.output)
     assert not output.exists(), output
-    assert args.requests > 0 and args.concurrency > 0
+    assert args.requests >= 4 and args.concurrency > 0
     tokens = list(range(131072))
     cached = 120000
     published, handoffs, errors, ranks = {}, [], [], set()
     lock = threading.Lock()
+    bootstrap = {'generation': 0, 'failure': None}
     responses = {}
     for bad in (False, True):
         responses[bad] = json.dumps({
@@ -60,14 +61,31 @@ def main():
 
         def do_GET(self):
             if self.path == '/query':
-                body = json.dumps({str(i): {'engine_id': f'engine-{i}'}
+                with lock:
+                    generation, failure = bootstrap['generation'], bootstrap['failure']
+                if failure == 'http':
+                    self.reply(b'{}', status=503)
+                    return
+                if failure == 'timeout':
+                    time.sleep(3)
+                body = json.dumps({str(i): {'engine_id': f'engine-{i}-g{generation}'}
                                    for i in range(2)}).encode()
+                if failure == 'missing-rank':
+                    body = b'{"99":{"engine_id":"wrong-rank"}}'
+                elif failure == 'empty-id':
+                    body = b'{"0":{"engine_id":""},"1":{"engine_id":""}}'
+                elif failure == 'invalid-json':
+                    body = b'not-json'
             elif self.path == '/metrics':
                 body = '\n'.join(f'vllm:num_requests_running{{engine="{i}"}} 0'
                                  for i in range(self.server.ranks)).encode()
             else:
                 body = b'{"status":"healthy","data":[{"id":"handoff-test"}]}'
-            self.reply(body)
+            try:
+                self.reply(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # Expected when the bounded bootstrap query times out.
+                pass
 
         def do_POST(self):
             arrived = time.monotonic()
@@ -83,7 +101,7 @@ def main():
                     assert body['kv_transfer_params']['do_remote_decode'] is True
                     rank = self.headers.get('X-data-parallel-rank', '0')
                     with lock:
-                        published[request_id] = (time.monotonic(), rank)
+                        published[request_id] = (time.monotonic(), rank, bootstrap['generation'])
                     self.reply(responses[body['messages'][0]['content'] == 'invalid-ids'])
                     return
                 params = body['kv_transfer_params']
@@ -97,8 +115,9 @@ def main():
                 assert params['transfer_id'].startswith('xfer-')
                 assert body.get('return_token_ids') is not True
                 with lock:
-                    start, rank = published[request_id]
-                    assert params['remote_engine_id'] == f'engine-{rank}'
+                    start, rank, generation = published[request_id]
+                    expected = f'engine-{rank}-g{generation}'
+                    assert params['remote_engine_id'] == expected, (params['remote_engine_id'], expected)
                     ranks.add(rank)
                     handoffs.append(arrived - start)
                 result = {'id': request_id, 'object': 'chat.completion', 'model': 'handoff-test',
@@ -174,8 +193,14 @@ def main():
                 assert result['choices'][0]['message']['content'] == 'OK'
                 assert result['usage']['prompt_tokens_details']['cached_tokens'] == cached
 
-            with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-                list(pool.map(call, (f'case-{i}:' + 'x' * 262144 for i in range(args.requests))))
+            # Keep the HTTP address and Router process unchanged while P restarts.
+            # D rejects a startup-cached engine ID even though P's health is OK.
+            split = max(1, args.requests // 2)
+            for generation, cases in [(0, range(split)), (1, range(split, args.requests))]:
+                with lock:
+                    bootstrap['generation'] = generation
+                with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+                    list(pool.map(call, (f'case-{i}:' + 'x' * 262144 for i in cases)))
             assert not errors, errors
             assert len(handoffs) == args.requests
             assert ranks == {'0', '1'}, ranks
@@ -186,15 +211,36 @@ def main():
             else:
                 raise AssertionError('Corrupt token IDs must fail before D dispatch')
             assert len(handoffs) == args.requests
+            bootstrap_failures = {}
+            for failure in ['http', 'missing-rank', 'empty-id', 'invalid-json', 'timeout']:
+                with lock:
+                    bootstrap['failure'] = failure
+                before = time.monotonic()
+                try:
+                    call('bootstrap-failure')
+                except urllib.error.HTTPError as error:
+                    assert error.code == 500
+                else:
+                    raise AssertionError(f'{failure}: stale or wrong-rank identity reached D')
+                elapsed = time.monotonic() - before
+                assert elapsed < 5, (failure, elapsed)
+                assert len(handoffs) == args.requests
+                bootstrap_failures[failure] = elapsed
+            with lock:
+                bootstrap['failure'] = None
             ordered = sorted(handoffs)
             report.update(passed=True, elapsed_s=time.monotonic() - started,
                           handoff_publish_to_D_mean_s=statistics.fmean(handoffs),
                           handoff_publish_to_D_p99_s=ordered[min(len(ordered)-1, int(len(ordered)*.99))],
                           handoff_publish_to_D_max_s=ordered[-1],
                           engine_ranks=sorted(ranks), invalid_ids_rejected=True,
+                          prefill_restart_without_router_restart=True,
+                          bootstrap_failures_rejected_before_decode=bootstrap_failures,
                           backend_errors=errors,
                           timing_note='Fake P publish start to D HTTP handler entry; includes HTTP transport, not production TTFT')
         finally:
+            report.update(observed_handoffs=len(handoffs), backend_errors=errors,
+                          final_bootstrap_generation=bootstrap['generation'])
             proc.terminate()
             try:
                 proc.wait(timeout=5)
