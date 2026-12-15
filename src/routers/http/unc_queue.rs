@@ -275,12 +275,18 @@ impl UncQueue {
         headers: Option<&RequestHeaders>,
     ) -> (usize, f64, Vec<Page>, usize) {
         let field = |name: &str| headers.and_then(|h| h.get(name));
+        // ChatCompletionRequest reserializes this HashMap in random key order.
+        // Sort only the estimator's copy. Tool schemas and messages can be order-sensitive.
+        let mut template_kwargs = r["chat_template_kwargs"].clone();
+        if let Some(kwargs) = template_kwargs.as_object_mut() {
+            kwargs.sort_keys();
+        }
         let text = serde_json::to_string(&(
             field("x-tenant-id"),
             field("x-tokmo-tenant"),
             &r["model"],
             &r["cache_salt"],
-            &r["chat_template_kwargs"],
+            &template_kwargs,
             &r["chat_template"],
             &r["reasoning_effort"],
             &r["tools"],
@@ -495,6 +501,33 @@ mod tests {
             entry.0 -= Duration::from_secs(301);
         }
         assert_eq!(q.estimate(&r, None).0, 2);
+    }
+
+    #[tokio::test]
+    async fn template_key_order_preserves_prefix_but_values_remain_isolated() {
+        let q = UncQueue::new(LIMIT);
+        let ps = workers(1);
+        let mut r = request("tenant-a", 90000);
+        r["chat_template_kwargs"] =
+            json!({"thinking":true,"enable_thinking":true,"thinking_effort":"max"});
+        let original = r.to_string();
+        let (_, permit) = q.admit(&ps, &r, None).await.unwrap();
+        assert_eq!(permit.k, L);
+        permit.complete(
+            &json!({"usage":{"prompt_tokens":90000,"prompt_tokens_details":{"cached_tokens":0}}}),
+        );
+        assert_eq!(r.to_string(), original);
+
+        r["chat_template_kwargs"] =
+            json!({"thinking_effort":"max","enable_thinking":true,"thinking":true});
+        assert_ne!(r.to_string(), original);
+        r["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"next turn"}));
+        assert_eq!(q.estimate(&r, None).0, 0);
+        r["chat_template_kwargs"]["thinking_effort"] = json!("low");
+        assert_eq!(q.estimate(&r, None).0, L);
     }
 
     #[tokio::test]
