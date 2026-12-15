@@ -22,7 +22,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-const LIMIT: Duration = Duration::from_secs(180);
+const LIMIT: Duration = Duration::from_secs(90);
 const PAGE: usize = 4096;
 const LABEL: [&str; 4] = ["S", "M", "L", "XL"];
 type Page = [u8; 32];
