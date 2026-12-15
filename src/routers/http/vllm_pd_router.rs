@@ -697,14 +697,22 @@ impl VllmPDRouter {
         }
     }
 
-    /// Generate vLLM-specific request ID with prefill/decode addressing
-    fn generate_vllm_request_id(prefill_addr: &str, decode_addr: &str) -> String {
-        let uuid = Uuid::new_v4().to_string().replace('-', "");
-        let id = format!(
-            "___prefill_addr_{}___decode_addr_{}_{}",
-            prefill_addr, decode_addr, uuid
-        );
-        debug!(target: "pd_request_ids", worker_request_id = %id, "P/D dispatch");
+    // vLLM echoes X-Request-Id in public completion IDs. Mooncake exchanges
+    // endpoints and transfer_id in kv_transfer_params, so only logs need addresses.
+    fn generate_vllm_request_id(
+        connector: KvConnector,
+        prefill_addr: &str,
+        decode_addr: &str,
+    ) -> String {
+        let uuid = Uuid::new_v4().simple();
+        let id = match connector {
+            KvConnector::Mooncake => uuid.to_string(),
+            // Preserve the existing wire format for other connectors.
+            KvConnector::MoriIO | KvConnector::Nixl => {
+                format!("___prefill_addr_{prefill_addr}___decode_addr_{decode_addr}_{uuid}")
+            }
+        };
+        debug!(target: "pd_request_ids", worker_request_id = %id, prefill_addr, decode_addr, "P/D dispatch");
         id
     }
 
@@ -1167,14 +1175,7 @@ impl VllmPDRouter {
             prefill_http, prefill_zmq, decode_http, decode_zmq, path
         );
 
-        let request_id = Self::generate_vllm_request_id(prefill_zmq, decode_zmq);
-        debug!(
-            "Generated vLLM request ID for P2P coordination: {}",
-            request_id
-        );
-
-        // DO NOT add P2P metadata to internal request_id - let vLLM generate clean internal IDs
-        // The P2P metadata will be sent in X-Request-Id header instead
+        let request_id = Self::generate_vllm_request_id(self.kv_connector, prefill_zmq, decode_zmq);
 
         // Prepare prefill request (max_tokens=1 to force prefill-only mode)
         let mut prefill_request = Self::prepare_prefill_request(request_json.clone(), path);
@@ -1365,7 +1366,7 @@ impl VllmPDRouter {
             .http_client
             .post(format!("http://{}{}", decode_base_http, path))
             .header("Content-Type", "application/json")
-            .header("X-Request-Id", &request_id); // Same P2P coordination metadata in header
+            .header("X-Request-Id", &request_id);
 
         let effective_decode_dp_rank =
             if decode_dp_rank.is_none() && self.intra_node_data_parallel_size > 1 {
@@ -1612,15 +1613,10 @@ impl VllmPDRouter {
         let prefill_zmq_addr =
             self.get_zmq_address(prefill_worker.base_url(), ServiceType::Prefill);
         let decode_zmq_addr = self.get_zmq_address(decode_worker.base_url(), ServiceType::Decode);
-        let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
-
-        debug!("Generated vLLM request ID: {}", request_id);
-        debug!("🔍 vLLM Proxy Comparison:");
-        debug!("  📋 vLLM Proxy Request ID format: ___prefill_addr_{{zmq_addr}}___decode_addr_{{zmq_addr}}_{{uuid}}");
-        debug!("  📋 Our Request ID format: ___prefill_addr_{{http_addr}}___decode_addr_{{http_addr}}_{{uuid}}");
-        debug!("  📋 vLLM Proxy headers: Authorization: Bearer $OPENAI_API_KEY, X-Request-Id: {{request_id}}");
-        debug!(
-            "  📋 Our headers: Authorization: Bearer $OPENAI_API_KEY, X-Request-Id: {{request_id}}"
+        let request_id = Self::generate_vllm_request_id(
+            self.kv_connector,
+            &prefill_zmq_addr,
+            &decode_zmq_addr,
         );
 
         // Stage 1: Prepare prefill request with max_tokens=1 and kv_transfer_params
@@ -2028,7 +2024,11 @@ impl VllmPDRouter {
         let prefill_zmq_addr =
             self.get_zmq_address(prefill_worker.base_url(), ServiceType::Prefill);
         let decode_zmq_addr = self.get_zmq_address(decode_worker.base_url(), ServiceType::Decode);
-        let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
+        let request_id = Self::generate_vllm_request_id(
+            self.kv_connector,
+            &prefill_zmq_addr,
+            &decode_zmq_addr,
+        );
 
         let decode_base_url = decode_worker.base_url().to_string();
         let mut prefill_request = Self::prepare_prefill_request(original_request.clone(), path);
@@ -3063,6 +3063,29 @@ impl WorkerManagement for VllmPDRouter {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mooncake_worker_ids_are_opaque_and_unique() {
+        let next = || VllmPDRouter::generate_vllm_request_id(
+            KvConnector::Mooncake,
+            "192.0.2.1:8080",
+            "[2001:db8::1]:8081",
+        );
+        let id = next();
+        assert_ne!(id, next());
+        assert_eq!(id.len(), 32);
+        assert_eq!(Uuid::parse_str(&id).unwrap().get_version_num(), 4);
+    }
+
+    #[test]
+    fn other_connectors_keep_their_dispatch_format() {
+        for connector in [KvConnector::MoriIO, KvConnector::Nixl] {
+            let id = VllmPDRouter::generate_vllm_request_id(connector, "p:1", "d:2");
+            let suffix = id.strip_prefix("___prefill_addr_p:1___decode_addr_d:2_").unwrap();
+            assert_eq!(suffix.len(), 32);
+            assert!(Uuid::parse_str(suffix).is_ok());
+        }
+    }
 
     #[test]
     fn prefill_failure_blocks_aborted_handoffs() {

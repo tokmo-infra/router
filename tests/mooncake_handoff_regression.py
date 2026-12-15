@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import statistics
@@ -118,6 +119,7 @@ def main():
             try:
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 request_id = self.headers['X-Request-Id']
+                assert re.fullmatch(r'[0-9a-f]{32}', request_id), 'unexpected worker ID format'
                 with lock:
                     counts[self.server.role] += 1
                 if self.server.role == 'P':
@@ -129,7 +131,9 @@ def main():
                     assert body['kv_transfer_params']['do_remote_decode'] is True
                     rank = self.headers.get('X-data-parallel-rank', '0')
                     with lock:
-                        published[request_id] = (time.monotonic(), rank, bootstrap['generation'])
+                        assert request_id not in published
+                        published[request_id] = (time.monotonic(), rank, bootstrap['generation'],
+                                                 body['kv_transfer_params']['transfer_id'])
                     self.reply(responses[body['messages'][0]['content'] == 'invalid-ids'])
                     return
                 params = body['kv_transfer_params']
@@ -143,12 +147,13 @@ def main():
                 assert params['transfer_id'].startswith('xfer-')
                 assert body.get('return_token_ids') is not True
                 with lock:
-                    start, rank, generation = published[request_id]
+                    start, rank, generation, transfer_id = published[request_id]
+                    assert params['transfer_id'] == transfer_id
                     expected = f'engine-{rank}-g{generation}'
                     assert params['remote_engine_id'] == expected, (params['remote_engine_id'], expected)
                     ranks.add(rank)
                     handoffs.append(arrived - start)
-                result = {'id': request_id, 'object': 'chat.completion', 'model': 'handoff-test',
+                result = {'id': 'chatcmpl-' + request_id, 'object': 'chat.completion', 'model': 'handoff-test',
                           'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'OK'},
                                        'finish_reason': 'stop'}],
                           'usage': {'prompt_tokens': len(tokens), 'completion_tokens': 1,
@@ -218,6 +223,7 @@ def main():
                                                       'Authorization': 'Bearer EMPTY'})
                 with op.open(req, timeout=95) as response:
                     result = json.load(response)
+                assert re.fullmatch(r'chatcmpl-[0-9a-f]{32}', result['id'])
                 assert result['choices'][0]['message']['content'] == 'OK'
                 assert result['usage']['prompt_tokens_details']['cached_tokens'] == cached
 
