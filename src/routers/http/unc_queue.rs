@@ -25,6 +25,11 @@ use tokio::{
 const LIMIT: Duration = Duration::from_secs(90);
 const PAGE: usize = 4096;
 const LABEL: [&str; 4] = ["S", "M", "L", "XL"];
+const L: usize = 2;
+const XL: usize = 3;
+// Each P can run two L prefills or one XL. S/M only count against the active limit.
+const LARGE_CAPACITY: usize = 2;
+const LARGE_SLOTS: [usize; 4] = [0, 0, 1, 2];
 type Page = [u8; 32];
 
 pub(super) enum PrefillAdmission {
@@ -73,7 +78,7 @@ struct Ticket {
 struct Load {
     work: f64,
     active: usize,
-    large: usize,
+    large_slots: usize,
 }
 
 #[derive(Debug, Default)]
@@ -113,9 +118,29 @@ impl State {
             0.5 * (1. - share),
             0.5 * (1. - share),
         ];
+        let finish = |k: usize| {
+            self.pending[k]
+                .front()
+                .map(|head| self.served[k] + head.work / weights[k])
+        };
+        // Once XL is ahead of L, let one P finish its last L without refilling
+        // it. A stable URL keeps the choice independent of S/M load and P order.
+        let drain_for_xl = match (finish(L), finish(XL)) {
+            (Some(l), Some(xl)) if xl < l => ps
+                .iter()
+                .filter(|w| w.is_available())
+                .map(|w| w.url())
+                .filter(|url| {
+                    self.load
+                        .get(*url)
+                        .is_some_and(|load| load.large_slots == 1)
+                })
+                .min(),
+            _ => None,
+        };
         (0..4)
             .filter_map(|k| {
-                let head = self.pending[k].front()?;
+                let finish = finish(k)?;
                 let (p, _) = ps
                     .iter()
                     .enumerate()
@@ -123,12 +148,13 @@ impl State {
                     .filter_map(|(p, w)| {
                         let empty = Load::default();
                         let load = self.load.get(w.url()).unwrap_or(&empty);
-                        // Keep space for ordinary requests while a cold prefill runs.
-                        (load.active < 32 && (k < 2 || load.large == 0))
-                            .then_some((p, load.work + 256. * load.active as f64))
+                        (load.active < 32
+                            && load.large_slots + LARGE_SLOTS[k] <= LARGE_CAPACITY
+                            && !(k == L && drain_for_xl == Some(w.url())))
+                        .then_some((p, load.work + 256. * load.active as f64))
                     })
                     .min_by(|a, b| a.1.total_cmp(&b.1))?;
-                Some((k, p, self.served[k] + head.work / weights[k]))
+                Some((k, p, finish))
             })
             .min_by(|a, b| a.2.total_cmp(&b.2))
     }
@@ -180,7 +206,7 @@ impl Drop for Permit {
         let load = s.load.get_mut(&self.worker).unwrap();
         load.work = (load.work - self.work).max(0.);
         load.active -= 1;
-        load.large -= usize::from(self.k >= 2);
+        load.large_slots -= LARGE_SLOTS[self.k];
         if load.active == 0 {
             s.load.remove(&self.worker);
         }
@@ -353,7 +379,7 @@ impl UncQueue {
                         let worker = ps[p].url().to_owned();
                         let load = s.load.entry(worker.clone()).or_default();
                         load.active += 1;
-                        load.large += usize::from(k >= 2);
+                        load.large_slots += LARGE_SLOTS[k];
                         load.work += work;
                         s.notify();
                         drop(s);
@@ -472,7 +498,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_large_per_worker_fifo_cancel_and_short_bypass() {
+    async fn one_xl_per_worker_fifo_cancel_and_short_bypass() {
         let q = UncQueue::new(LIMIT);
         let ps = workers(2);
         let r = request("cold", 280000);
@@ -505,17 +531,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_l_per_worker_and_fifth_waits_for_a_release() {
+        let q = UncQueue::new(LIMIT);
+        let ps = workers(2);
+        let r = request("cold", 80000);
+        let mut active = Vec::new();
+        for _ in 0..4 {
+            let (p, permit) = q.admit(&ps, &r, None).await.unwrap();
+            assert_eq!(permit.k, L);
+            active.push((p, permit));
+        }
+        assert_ne!(active[0].0, active[1].0);
+        assert!(ps
+            .iter()
+            .all(|w| q.state.lock().load[w.url()].large_slots == 2));
+        let mut fifth = Box::pin(q.admit(&ps, &r, None));
+        assert!(futures::poll!(fifth.as_mut()).is_pending());
+        let (_, medium) = q.admit(&ps, &request("medium", 20000), None).await.unwrap();
+        assert_eq!(medium.k, 1);
+        drop(medium);
+        assert!(futures::poll!(fifth.as_mut()).is_pending());
+        let (p, permit) = active.pop().unwrap();
+        drop(permit);
+        let (next, fifth) = fifth.await.unwrap();
+        assert_eq!(next, p);
+        drop((active, fifth));
+        assert!(q.state.lock().load.is_empty());
+    }
+
+    #[tokio::test]
+    async fn xl_and_l_never_overlap_on_one_worker() {
+        let q = UncQueue::new(LIMIT);
+        let ps = workers(1);
+        let l = request("L", 80000);
+        let xl = request("XL", 280000);
+        let (_, first) = q.admit(&ps, &l, None).await.unwrap();
+        let mut large = Box::pin(q.admit(&ps, &xl, None));
+        assert!(futures::poll!(large.as_mut()).is_pending());
+        drop(first);
+        let (_, held) = large.await.unwrap();
+        assert_eq!(held.k, XL);
+        let mut later = Box::pin(q.admit(&ps, &l, None));
+        assert!(futures::poll!(later.as_mut()).is_pending());
+        drop(held);
+        drop(later.await.unwrap());
+        assert!(q.state.lock().load.is_empty());
+    }
+
+    #[test]
+    fn xl_turn_drains_one_worker_without_stalling_the_other() {
+        let now = Instant::now();
+        let mut ps = workers(2);
+        let mut s = State::default();
+        for w in &ps {
+            let load = s.load.entry(w.url().to_owned()).or_default();
+            load.active = 1;
+            load.large_slots = 1;
+        }
+        for (k, work) in [(L, 1.), (XL, 10.)] {
+            s.pending[k].push_back(Arc::new(Ticket {
+                since: now,
+                work,
+                wake: Notify::new(),
+            }));
+        }
+        // L still wins while its virtual finish time is lower.
+        assert_eq!(s.next(&ps, now).unwrap().1, 0);
+        s.served[L] = 200.;
+        assert_eq!(s.next(&ps, now).unwrap().1, 1);
+        ps.reverse();
+        assert_eq!(s.next(&ps, now).unwrap().1, 0);
+        // Both slots on the other P are now busy. Do not refill the draining P.
+        s.load.get_mut(ps[0].url()).unwrap().large_slots = 2;
+        assert!(s.next(&ps, now).is_none());
+        s.load.remove(ps[1].url());
+        let (k, p, _) = s.next(&ps, now).unwrap();
+        assert_eq!((k, p), (XL, 1));
+        s.pending[XL].clear();
+        assert_eq!(s.next(&ps, now).unwrap().0, L);
+    }
+
+    #[tokio::test]
     async fn expiry_does_not_cancel_admitted_or_create_a_ghost() {
         tiktoken_rs::o200k_base_singleton();
         let q = UncQueue::new(Duration::from_millis(150));
         let ps = workers(1);
         let r = request("cold", 80000);
         let (_, first) = q.admit(&ps, &r, None).await.unwrap();
+        let (_, second) = q.admit(&ps, &r, None).await.unwrap();
         let err = q.admit(&ps, &r, None).await.err().unwrap();
         assert_eq!(err.status(), 429);
         assert_eq!(err.headers()["retry-after"], "5");
-        assert_eq!(q.state.lock().load[ps[0].url()].active, 1);
-        drop(first);
+        assert_eq!(q.state.lock().load[ps[0].url()].active, 2);
+        assert_eq!(q.state.lock().load[ps[0].url()].large_slots, 2);
+        drop((first, second));
         assert!(q.state.lock().pending.iter().all(VecDeque::is_empty));
         assert!(q.state.lock().load.is_empty());
         ps[0].set_healthy(false);
