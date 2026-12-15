@@ -123,7 +123,7 @@ fn live_kv_rows(base: &str, body: &str, now: Instant) -> Vec<(String, LiveKv)> {
             Some((format!("{}@{}",base,rank),LiveKv{usage,observed:now}))
         }).collect()
 }
-fn prefill_work(q: f64, c: f64) -> f64 {
+pub(super) fn prefill_work(q: f64, c: f64) -> f64 {
     // Linear token work + attention q*(c+q/2), normalized to 128K.
     // Deliberately a heuristic, not an offline-fitted nanosecond cost model.
     q + q * (c + q * 0.5) / 131072.0
