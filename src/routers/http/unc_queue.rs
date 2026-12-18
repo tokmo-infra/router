@@ -3,6 +3,7 @@
 mod elastic;
 mod pool;
 mod shadow;
+mod tail;
 use super::token_balance::{prefill_work, Reservation};
 use crate::{core::Worker, policies::RequestHeaders};
 use axum::{
@@ -175,6 +176,7 @@ pub(super) struct UncQueue {
     elastic: Option<elastic::Elastic>,
     shadow: Option<shadow::Shadow>,
     correct: bool,
+    tail: Option<tail::Tracker>,
     // Only hashes of cumulative prefixes from completed prefills, shared across P.
     pages: Mutex<LruCache<Page, (Instant, f64)>>,
     limit: Duration,
@@ -217,6 +219,7 @@ pub(super) struct Permit {
     pages: Vec<Page>,
     bytes: usize,
     comparison: Option<shadow::Comparison>,
+    tail: Option<tail::Observation>,
 }
 
 impl Drop for Permit {
@@ -280,6 +283,9 @@ impl Permit {
                 {
                     return;
                 }
+                if let (Some(tracker), Some(obs)) = (&self.owner.tail, self.tail.take()) {
+                    tracker.complete(obs, n as usize, (n - c) as usize, self.k);
+                }
                 shadow.complete(
                     comparison,
                     (n - c) as usize,
@@ -306,6 +312,7 @@ impl UncQueue {
             elastic: None,
             shadow: None,
             correct: false,
+            tail: None,
             pages: Mutex::new(LruCache::new(NonZeroUsize::new(262144).unwrap())),
             limit,
         })
@@ -410,6 +417,13 @@ impl UncQueue {
             };
             // The original wait check has succeeded. A peer hint may discount
             // future backlog but cannot grant priority or undo a rejection.
+            let tail = self.tail.as_ref().and_then(|tracker| {
+                let c = comparison.as_ref()?;
+                if r["model"].as_str() != Some("kimi-k3.1-pro") {
+                    return None;
+                }
+                tracker.prepare(&estimate, c.is_local())
+            });
             let (k, work) = if let Some((new_k, new_work)) = comparison
                 .as_ref()
                 .filter(|_| self.correct)
@@ -417,6 +431,12 @@ impl UncQueue {
             {
                 elastic.revise(id, new_k, new_work);
                 metrics::counter!("vllm_router_unc_corrected_total","bucket"=>LABEL[k],"corrected"=>LABEL[new_k]).increment(1);
+                (new_k, new_work)
+            } else if let Some((new_k, new_work)) = self.tail.as_ref().and_then(|tracker| {
+                tracker.correction(tail.as_ref()?, &estimate)
+            }) {
+                elastic.revise(id, new_k, new_work);
+                metrics::counter!("vllm_router_unc_local_tail_applied_total","bucket"=>LABEL[k],"corrected"=>LABEL[new_k]).increment(1);
                 (new_k, new_work)
             } else {
                 (k, work)
@@ -430,6 +450,7 @@ impl UncQueue {
                 pages: estimate.pages,
                 bytes,
                 comparison,
+                tail,
             };
             metrics::counter!("vllm_router_unc_admitted_total","bucket"=>LABEL[k],"worker"=>permit.worker.clone()).increment(1);
             return Ok((0, permit));
@@ -503,6 +524,7 @@ impl UncQueue {
                                 pages,
                                 bytes,
                                 comparison: None,
+                                tail: None,
                             },
                         ));
                     }

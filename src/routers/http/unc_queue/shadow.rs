@@ -36,6 +36,10 @@ pub(super) struct Comparison {
 }
 
 impl Comparison {
+    pub(super) fn is_local(&self) -> bool {
+        self.source == "local"
+    }
+
     pub(super) fn correction(&self, e: &Estimate) -> Option<(usize, f64)> {
         if !self.trusted || self.candidate >= self.base {
             return None;

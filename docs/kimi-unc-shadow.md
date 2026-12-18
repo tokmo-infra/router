@@ -79,3 +79,47 @@ sum by (bucket, candidate, actual) (
 Run `cargo test --locked --lib routers::http::` for queue isolation, cancellation, feedback, worker availability and measured usage tests.
 
 For a full loopback smoke test, build the binary with `cargo build --locked --bin vllm-router` and run `python3 tests/elastic_pd_regression.py`. The test compares both topologies with correction disabled, with shadow enabled and with correction enabled. It checks the actual P and D destinations, bootstrap identity, measured cache transfer and 429 response.
+
+## Optional K31 local tail estimate
+
+`VLLM_ROUTER_PD_UNC_LOCAL_TAIL` is read once at startup. It defaults to
+`off`. Set `observe` with multi-P shadow or peer correction to record a
+candidate without changing scheduling. Set `apply` only with multi-P peer
+correction to revise the local reservation after the existing admission
+check. Removing this option restores the original behavior. No model,
+worker, cache service, or gateway changes are required.
+
+Only namespaced text chat for `kimi-k3.1-pro` with measured, consistent
+prefill usage can populate this history. In addition to existing full
+4 KiB cumulative hashes, each P retains at most 4,096 entries containing
+the last full page key, hash and byte length of the partial page, the
+prompt token count modulo 512 and a timestamp. No plaintext or token IDs
+are stored. Lookup must match both the full-page chain and the remaining
+bytes up to the previous message boundary. The new request must repeat
+or append to that exact prefix. An estimate with a peer extension never
+receives a second discount.
+
+The estimate reuses the existing suffix token density. For a verified
+prefix extension, scale the old UNC by the ratio of novel bytes to the
+original estimated suffix, round up, and add the previous partial
+512-token block and 64 tokens of margin. This is a heuristic for the K31
+512-token prefill match unit. Byte equality cannot guarantee KV residency.
+Do not enable this mode on a different block size without recalibration.
+
+- Keep the original estimate on contention, missing evidence, expired
+  history or an unchanged bucket. S/M history lasts at most 90 seconds.
+- L can move to a short bucket only within 15 seconds of the measured
+  prefill and only at or below 8,064 estimated tokens. XL stays unchanged.
+- Preserve half of the estimated compute savings in the reservation.
+  An applied L-to-short change measured as L or XL pauses local changes
+  on that P for 30 seconds. A rejected request never gets a reservation.
+- `vllm_router_unc_local_tail_total` compares `base`, `candidate`, `applied`
+  and `actual` on measured requests with a lower token candidate. Check
+  the full cohort separately with `vllm_router_unc_completed_total`.
+  `vllm_router_unc_local_tail_applied_total` counts revised reservations
+  and `vllm_router_unc_local_tail_false_short_total` counts harmful applied
+  promotions. Compare counter deltas over the same process lifetime.
+
+Run the HTTP unit tests and the loopback regression described above.
+Before promotion, check actual false-short rates, delayed responses,
+throughput, CPU and admission errors against a matched baseline.

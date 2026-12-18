@@ -120,7 +120,7 @@ class Backend(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def lab(enabled, paired=False):
+def lab(enabled, paired=False, tail=None):
     with tempfile.TemporaryDirectory(dir="/tmp") as td, contextlib.ExitStack() as stack:
         root = pathlib.Path(td)
         order = [1, 2] if paired else [1, 2, 3]
@@ -165,6 +165,8 @@ def lab(enabled, paired=False):
             env["VLLM_ROUTER_PD_UNC_PEER_CORRECTION"] = "1"
         elif enabled:
             env["VLLM_ROUTER_PD_UNC_SHADOW"] = "1"
+        if tail:
+            env["VLLM_ROUTER_PD_UNC_LOCAL_TAIL"] = tail
         http, m = free(), free()
         url = "http://127.0.0.1:%d" % http
         log = stack.enter_context((root / "router.log").open("w+"))
@@ -228,7 +230,7 @@ def lab(enabled, paired=False):
         )
         seq = []
 
-        def direct(text, salt, n, c, reject=False):
+        def direct(text, salt, n, c, reject=False, append=None):
             node = order[len(seq) % len(order)]
             state = root / str(node)
             for server in servers.values():
@@ -245,6 +247,8 @@ def lab(enabled, paired=False):
                 "top_p": 0.95,
                 "stream": False,
             }
+            if append is not None:
+                payload["messages"].append({"role": "assistant", "content": append})
             req = request.Request(
                 url + "/v1/chat/completions",
                 json.dumps(payload).encode(),
@@ -305,6 +309,14 @@ def lab(enabled, paired=False):
             if enabled == "correct":
                 row["applied"] = live["bucket"]
                 assert live["actual"] == row["actual"]
+                if tail and append is not None:
+                    observed = one(diff, "unc_local_tail_total")
+                    assert observed == {
+                        "base": "M",
+                        "candidate": "S",
+                        "actual": "S",
+                        "applied": live["bucket"],
+                    }, observed
             else:
                 assert live == {"bucket": row["bucket"], "actual": row["actual"]}
             return row
@@ -341,9 +353,23 @@ def exercise(mode, paired):
         return seq
 
 
+def local_tail(mode, paired):
+    with lab("correct", paired, tail=mode) as (call, seq):
+        text = " apple" * 1280
+        call(text, "chat", 1070, 0)
+        # Rotate through all other lanes without warming this prefix there.
+        for i in range(1 if paired else 2):
+            call("other", "other" + str(i), 12, 0)
+        r = call(text, "chat", 2700, 1024, append=" orange" * 1620)
+        assert r["source"] == "local" and r["actual"] == "S"
+        assert r["applied"] == ("S" if mode == "apply" else "M"), r
+        return [(node, code, n, c) for node, code, _, n, c in seq]
+
+
 if __name__ == "__main__":
     for paired in (False, True):
         control = exercise(False, paired)
         assert exercise("shadow", paired) == control
         exercise("correct", paired)
+        assert local_tail("observe", paired) == local_tail("apply", paired)
         print("PASS", "paired 2P2D" if paired else "shared 3P1D")

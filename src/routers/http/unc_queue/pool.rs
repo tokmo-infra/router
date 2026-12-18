@@ -28,6 +28,9 @@ impl DirectQueue {
         let shadow = std::env::var("VLLM_ROUTER_PD_UNC_SHADOW").as_deref() == Ok("1");
         let correct = std::env::var("VLLM_ROUTER_PD_UNC_PEER_CORRECTION").as_deref() == Ok("1");
         let paired = std::env::var("VLLM_ROUTER_PD_ELASTIC_PAIR_BY_ORDER").as_deref() == Ok("1");
+        let tail = super::tail::Mode::parse(
+            std::env::var_os("VLLM_ROUTER_PD_UNC_LOCAL_TAIL").as_deref(), shadow, correct,
+        )?;
         if (shadow || correct || paired) && states.is_none() {
             return Err("multi-P options require per-P elastic states".into());
         }
@@ -61,7 +64,9 @@ impl DirectQueue {
                         .collect();
                 }
                 for (_, lane) in lanes {
-                    Arc::get_mut(lane).unwrap().correct = correct;
+                    let queue = Arc::get_mut(lane).unwrap();
+                    queue.correct = correct;
+                    queue.tail = tail.map(super::tail::Tracker::new);
                 }
             }
             return Ok(Some(Arc::new(q)));
