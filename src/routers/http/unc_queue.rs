@@ -1,6 +1,8 @@
 //! Opt-in, direct PD only. This schedules whole requests before decode admission.
 //! Prefix observations are hints only. They never influence KV or token accounting.
 mod elastic;
+mod pool;
+mod shadow;
 use super::token_balance::{prefill_work, Reservation};
 use crate::{core::Worker, policies::RequestHeaders};
 use axum::{
@@ -10,6 +12,7 @@ use axum::{
 };
 use lru::LruCache;
 use parking_lot::Mutex;
+pub(super) use pool::DirectQueue;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -170,6 +173,8 @@ impl State {
 pub(super) struct UncQueue {
     state: Mutex<State>,
     elastic: Option<elastic::Elastic>,
+    shadow: Option<shadow::Shadow>,
+    correct: bool,
     // Only hashes of cumulative prefixes from completed prefills, shared across P.
     pages: Mutex<LruCache<Page, (Instant, f64)>>,
     limit: Duration,
@@ -193,6 +198,16 @@ impl Drop for Waiting<'_> {
     }
 }
 
+struct Estimate {
+    k: usize,
+    work: f64,
+    pages: Vec<Page>,
+    cached: f64,
+    local_bytes: usize,
+    unc: usize,
+    text: String,
+}
+
 pub(super) struct Permit {
     owner: Arc<UncQueue>,
     slot: Option<u64>,
@@ -201,6 +216,7 @@ pub(super) struct Permit {
     work: f64,
     pages: Vec<Page>,
     bytes: usize,
+    comparison: Option<shadow::Comparison>,
 }
 
 impl Drop for Permit {
@@ -222,7 +238,7 @@ impl Drop for Permit {
 }
 
 impl Permit {
-    fn complete(self, response: &Value) {
+    fn complete(mut self, response: &Value) {
         let u = &response["usage"];
         let (n, read) = if response["type"] == "message" {
             let read = u["cache_read_input_tokens"].as_u64();
@@ -252,31 +268,30 @@ impl Permit {
             for &page in &self.pages {
                 cache.put(page, (now, n as f64 / self.bytes as f64));
             }
+            drop(cache);
+            if let (Some(shadow), Some(comparison), Some(c)) = (
+                &self.owner.shadow,
+                self.comparison.take(),
+                read.filter(|&c| c <= n),
+            ) {
+                // Reject incomplete or contradictory measurements just as the
+                // Mooncake handoff does. The live LRU above is unchanged.
+                if super::pd_usage::attach_mooncake_prefill_usage(response, &mut json!({})).is_err()
+                {
+                    return;
+                }
+                shadow.complete(
+                    comparison,
+                    (n - c) as usize,
+                    std::mem::take(&mut self.pages),
+                    n as f64 / self.bytes as f64,
+                );
+            }
         }
     }
 }
 
 impl UncQueue {
-    pub(super) fn from_env() -> Result<Option<Arc<Self>>, String> {
-        let path = std::env::var_os("VLLM_ROUTER_PD_ELASTIC_STATE");
-        let legacy = std::env::var("VLLM_ROUTER_PD_UNC_QUEUE").as_deref() == Ok("1");
-        if path.is_some() && legacy {
-            return Err("select only one UNC admission policy".into());
-        }
-        if path.is_none() && !legacy {
-            return Ok(None);
-        }
-        if std::env::var_os("VLLM_ROUTER_PD_TOKEN_BALANCE_CONFIG").is_some() {
-            return Err("UNC queue conflicts with token balancing".into());
-        }
-        tiktoken_rs::o200k_base_singleton();
-        let mut q = Self::new(LIMIT);
-        if let Some(path) = path {
-            Arc::get_mut(&mut q).unwrap().elastic = Some(elastic::Elastic::new(path.into()));
-        }
-        Ok(Some(q))
-    }
-
     fn classify(&self, q: usize) -> usize {
         if self.elastic.is_some() {
             elastic::bucket(q)
@@ -289,16 +304,14 @@ impl UncQueue {
         Arc::new(Self {
             state: Mutex::default(),
             elastic: None,
+            shadow: None,
+            correct: false,
             pages: Mutex::new(LruCache::new(NonZeroUsize::new(262144).unwrap())),
             limit,
         })
     }
 
-    fn estimate(
-        &self,
-        r: &Value,
-        headers: Option<&RequestHeaders>,
-    ) -> (usize, f64, Vec<Page>, usize) {
+    fn estimate(&self, r: &Value, headers: Option<&RequestHeaders>) -> Estimate {
         let field = |name: &str| headers.and_then(|h| h.get(name));
         // ChatCompletionRequest reserializes this HashMap in random key order.
         // Sort only the estimator's copy. Tool schemas and messages can be order-sensitive.
@@ -347,12 +360,15 @@ impl UncQueue {
             }
         }
         let q = tokens(&text[text.floor_char_boundary(bytes)..]);
-        (
-            self.classify(q),
-            prefill_work(q as f64, cached),
+        Estimate {
+            k: self.classify(q),
+            work: prefill_work(q as f64, cached),
             pages,
-            text.len(),
-        )
+            cached,
+            local_bytes: bytes,
+            unc: q,
+            text,
+        }
     }
 
     pub(super) async fn admit(
@@ -363,7 +379,8 @@ impl UncQueue {
     ) -> Result<(usize, Permit), Response> {
         let since = Instant::now();
         let deadline = since + self.limit;
-        let (k, work, pages, bytes) = self.estimate(r, headers);
+        let estimate = self.estimate(r, headers);
+        let (k, work, bytes) = (estimate.k, estimate.work, estimate.text.len());
         metrics::histogram!("vllm_router_unc_estimate_seconds")
             .record(since.elapsed().as_secs_f64());
         if let Some(elastic) = &self.elastic {
@@ -375,7 +392,13 @@ impl UncQueue {
                     .into_response());
             }
             let worker = ps[0].url().to_owned();
-            let Some(id) = elastic.take(k, work, since) else {
+            let slot = elastic.take(k, work, since);
+            // Shadow observations cannot affect the live reservation or its deadline.
+            let comparison = self
+                .shadow
+                .as_ref()
+                .and_then(|shadow| shadow.observe(&estimate, r, headers, since, slot.is_some()));
+            let Some(id) = slot else {
                 return Err((
                     StatusCode::TOO_MANY_REQUESTS,
                     [("retry-after", "5")],
@@ -385,18 +408,34 @@ impl UncQueue {
                 )
                     .into_response());
             };
+            // The original wait check has succeeded. A peer hint may discount
+            // future backlog but cannot grant priority or undo a rejection.
+            let (k, work) = if let Some((new_k, new_work)) = comparison
+                .as_ref()
+                .filter(|_| self.correct)
+                .and_then(|c| c.correction(&estimate))
+            {
+                elastic.revise(id, new_k, new_work);
+                metrics::counter!("vllm_router_unc_corrected_total","bucket"=>LABEL[k],"corrected"=>LABEL[new_k]).increment(1);
+                (new_k, new_work)
+            } else {
+                (k, work)
+            };
             let permit = Permit {
                 owner: self.clone(),
                 slot: Some(id),
                 worker,
                 k,
                 work,
-                pages,
+                pages: estimate.pages,
                 bytes,
+                comparison,
             };
             metrics::counter!("vllm_router_unc_admitted_total","bucket"=>LABEL[k],"worker"=>permit.worker.clone()).increment(1);
             return Ok((0, permit));
         }
+        let pages = estimate.pages;
+        drop(estimate.text);
         let ticket = Arc::new(Ticket {
             since,
             wake: Notify::new(),
@@ -463,6 +502,7 @@ impl UncQueue {
                                 work,
                                 pages,
                                 bytes,
+                                comparison: None,
                             },
                         ));
                     }
@@ -547,7 +587,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"role":"user","content":"one more"}));
-        assert_eq!(q.estimate(&r, None).0, 0);
+        assert_eq!(q.estimate(&r, None).k, 0);
         for field in [
             "cache_salt",
             "model",
@@ -557,12 +597,12 @@ mod tests {
         ] {
             let mut other = r.clone();
             other[field] = json!("different");
-            assert_eq!(q.estimate(&other, None).0, 2);
+            assert_eq!(q.estimate(&other, None).k, 2);
         }
         for (_, entry) in q.pages.lock().iter_mut() {
             entry.0 -= Duration::from_secs(301);
         }
-        assert_eq!(q.estimate(&r, None).0, 2);
+        assert_eq!(q.estimate(&r, None).k, 2);
     }
 
     #[tokio::test]
@@ -587,9 +627,9 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"role":"user","content":"next turn"}));
-        assert_eq!(q.estimate(&r, None).0, 0);
+        assert_eq!(q.estimate(&r, None).k, 0);
         r["chat_template_kwargs"]["thinking_effort"] = json!("low");
-        assert_eq!(q.estimate(&r, None).0, L);
+        assert_eq!(q.estimate(&r, None).k, L);
     }
 
     #[tokio::test]

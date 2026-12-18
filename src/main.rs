@@ -670,8 +670,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("DEBUG: Prefill URLs parsed: {:?}", prefill_urls);
     // Parse CLI arguments with clap using filtered args
     println!("DEBUG: Parsing CLI arguments with clap");
-    println!("DEBUG: Filtered args: {:?}", filtered_args);
-    let cli_args = CliArgs::parse_from(filtered_args);
+    let mut cli_args = CliArgs::parse_from(filtered_args);
+    // Container deployments can mount the worker credential read-only. Never
+    // include the key in the image, process arguments or startup diagnostics.
+    if let Some(path) = std::env::var_os("VLLM_ROUTER_API_KEY_FILE") {
+        if cli_args.api_key.is_some() {
+            return Err("choose either --api-key or VLLM_ROUTER_API_KEY_FILE".into());
+        }
+        let key = std::fs::read_to_string(path)?;
+        let key = key.trim_end_matches(['\r', '\n']);
+        if key.is_empty() || key.contains(['\r', '\n']) {
+            return Err("expected a single nonempty API key".into());
+        }
+        cli_args.api_key = Some(key.to_owned());
+    }
     println!("DEBUG: CLI args parsed successfully");
     println!(
         "DEBUG: vllm_pd_disaggregation: {}",

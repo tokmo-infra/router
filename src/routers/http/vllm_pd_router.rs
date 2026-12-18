@@ -1,7 +1,7 @@
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::dp_utils;
-use super::unc_queue::{UncQueue, PrefillAdmission};
+use super::unc_queue::{DirectQueue, PrefillAdmission};
 use super::token_balance::{TokenBalancer, Reservation as TokenReservation};
 use super::logprobs_merge;
 use super::pd_router::PdRouterBase;
@@ -50,7 +50,7 @@ pub struct VllmPDRouter {
     // Shared by all direct routes; never held across an await.
     decode_admission: parking_lot::Mutex<()>,
     token_balancer: Option<Arc<TokenBalancer>>,
-    unc_queue: Option<Arc<UncQueue>>,
+    unc_queue: Option<Arc<DirectQueue>>,
     /// Service discovery registry for dynamic ZMQ address resolution
     service_registry: Arc<ServiceRegistry>,
     /// HTTP client for making requests to discovered services
@@ -206,7 +206,7 @@ impl VllmPDRouter {
             return Ok((p,d,reservation,Some(PrefillAdmission::Token(pr))));
         }
         let (p, admission) = if let Some(queue) = &self.unc_queue {
-            let (p, permit) = queue.admit(ps, request, headers).await?;
+            let (p, permit) = queue.admit(ps, ds, request, headers).await?;
             // Do not dispatch a queued request to a removed/replaced worker.
             let registry = &self.pd_router.worker_registry;
             if !registry.get_prefill_workers().iter().any(|w| Arc::ptr_eq(w, &ps[p])) {
@@ -218,8 +218,15 @@ impl VllmPDRouter {
                 .ok_or_else(|| unavailable("no prefill workers"))?;
             (p, None)
         };
-        let (d,r) = select_and_reserve_decode(&self.decode_admission,self.policy_registry.get_decode_policy().as_ref(),ds,text,headers)
-            .ok_or_else(|| unavailable("no decode workers"))?;
+        let (d,r) = if let Some(target) = self.unc_queue.as_ref().and_then(|q| q.paired_decode(ps[p].url())) {
+            let _guard = self.decode_admission.lock();
+            let d = ds.iter().position(|d| d.url() == target && d.is_available())
+                .ok_or_else(|| unavailable("paired decode unavailable"))?;
+            (d, OwnedLoadReservation::new(ds[d].clone()))
+        } else {
+            select_and_reserve_decode(&self.decode_admission,self.policy_registry.get_decode_policy().as_ref(),ds,text,headers)
+                .ok_or_else(|| unavailable("no decode workers"))?
+        };
         if self.unc_queue.is_some() && !self.pd_router.worker_registry.get_decode_workers().iter().any(|w| Arc::ptr_eq(w,&ds[d])) {
             return Err(unavailable("decode worker removed"));
         }
@@ -2265,6 +2272,7 @@ impl VllmPDRouter {
             );
 
             // Create underlying PD router with provided worker lists
+            let unc_queue = DirectQueue::from_env(&prefill_urls, &decode_urls)?;
             let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
 
             // No service discovery in direct URL mode
@@ -2352,7 +2360,7 @@ impl VllmPDRouter {
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 decode_admission: parking_lot::Mutex::new(()),
                 token_balancer: TokenBalancer::from_env()?,
-                unc_queue: UncQueue::from_env()?,
+                unc_queue,
             })
         }
     }

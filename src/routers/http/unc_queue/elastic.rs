@@ -127,6 +127,20 @@ impl Elastic {
         id
     }
 
+    pub(super) fn revise(&self, id: u64, k: usize, work: f64) {
+        if let Some(job) = self
+            .book
+            .lock()
+            .jobs
+            .iter_mut()
+            .rev()
+            .find(|job| job.0 == id)
+        {
+            job.1 = k;
+            job.2 = work;
+        }
+    }
+
     pub(super) fn release(&self, id: u64) {
         self.book.lock().release(id);
     }
