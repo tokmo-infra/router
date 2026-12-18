@@ -1,5 +1,6 @@
 //! Opt-in, direct PD only. This schedules whole requests before decode admission.
 //! Prefix observations are hints only. They never influence KV or token accounting.
+mod elastic;
 use super::token_balance::{prefill_work, Reservation};
 use crate::{core::Worker, policies::RequestHeaders};
 use axum::{
@@ -168,6 +169,7 @@ impl State {
 #[derive(Debug)]
 pub(super) struct UncQueue {
     state: Mutex<State>,
+    elastic: Option<elastic::Elastic>,
     // Only hashes of cumulative prefixes from completed prefills, shared across P.
     pages: Mutex<LruCache<Page, (Instant, f64)>>,
     limit: Duration,
@@ -193,6 +195,7 @@ impl Drop for Waiting<'_> {
 
 pub(super) struct Permit {
     owner: Arc<UncQueue>,
+    slot: Option<u64>,
     worker: String,
     k: usize,
     work: f64,
@@ -202,6 +205,10 @@ pub(super) struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        if let (Some(elastic), Some(id)) = (&self.owner.elastic, self.slot) {
+            elastic.release(id);
+            return;
+        }
         let mut s = self.owner.state.lock();
         let load = s.load.get_mut(&self.worker).unwrap();
         load.work = (load.work - self.work).max(0.);
@@ -238,7 +245,7 @@ impl Permit {
         };
         if let Some(n) = n.filter(|&n| n > 0) {
             if let Some(c) = read.filter(|&c| c <= n) {
-                metrics::counter!("vllm_router_unc_completed_total","bucket"=>LABEL[self.k],"actual"=>LABEL[bucket((n-c) as usize)]).increment(1);
+                metrics::counter!("vllm_router_unc_completed_total","bucket"=>LABEL[self.k],"actual"=>LABEL[self.owner.classify((n-c) as usize)]).increment(1);
             }
             let now = Instant::now();
             let mut cache = self.owner.pages.lock();
@@ -251,19 +258,37 @@ impl Permit {
 
 impl UncQueue {
     pub(super) fn from_env() -> Result<Option<Arc<Self>>, String> {
-        if std::env::var("VLLM_ROUTER_PD_UNC_QUEUE").as_deref() != Ok("1") {
+        let path = std::env::var_os("VLLM_ROUTER_PD_ELASTIC_STATE");
+        let legacy = std::env::var("VLLM_ROUTER_PD_UNC_QUEUE").as_deref() == Ok("1");
+        if path.is_some() && legacy {
+            return Err("select only one UNC admission policy".into());
+        }
+        if path.is_none() && !legacy {
             return Ok(None);
         }
         if std::env::var_os("VLLM_ROUTER_PD_TOKEN_BALANCE_CONFIG").is_some() {
             return Err("UNC queue conflicts with token balancing".into());
         }
         tiktoken_rs::o200k_base_singleton();
-        Ok(Some(Self::new(LIMIT)))
+        let mut q = Self::new(LIMIT);
+        if let Some(path) = path {
+            Arc::get_mut(&mut q).unwrap().elastic = Some(elastic::Elastic::new(path.into()));
+        }
+        Ok(Some(q))
+    }
+
+    fn classify(&self, q: usize) -> usize {
+        if self.elastic.is_some() {
+            elastic::bucket(q)
+        } else {
+            bucket(q)
+        }
     }
 
     fn new(limit: Duration) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
+            elastic: None,
             pages: Mutex::new(LruCache::new(NonZeroUsize::new(262144).unwrap())),
             limit,
         })
@@ -322,7 +347,12 @@ impl UncQueue {
             }
         }
         let q = tokens(&text[text.floor_char_boundary(bytes)..]);
-        (bucket(q), prefill_work(q as f64, cached), pages, text.len())
+        (
+            self.classify(q),
+            prefill_work(q as f64, cached),
+            pages,
+            text.len(),
+        )
     }
 
     pub(super) async fn admit(
@@ -336,6 +366,37 @@ impl UncQueue {
         let (k, work, pages, bytes) = self.estimate(r, headers);
         metrics::histogram!("vllm_router_unc_estimate_seconds")
             .record(since.elapsed().as_secs_f64());
+        if let Some(elastic) = &self.elastic {
+            if ps.len() != 1 || !ps[0].is_available() {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "need one available prefill worker",
+                )
+                    .into_response());
+            }
+            let worker = ps[0].url().to_owned();
+            let Some(id) = elastic.take(k, work, since) else {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "5")],
+                    Json(json!({"error":{"type":"engine_overloaded_error",
+                        "message":"Predicted prefill wait exceeds 60 seconds",
+                        "code":"engine_overloaded_error"}})),
+                )
+                    .into_response());
+            };
+            let permit = Permit {
+                owner: self.clone(),
+                slot: Some(id),
+                worker,
+                k,
+                work,
+                pages,
+                bytes,
+            };
+            metrics::counter!("vllm_router_unc_admitted_total","bucket"=>LABEL[k],"worker"=>permit.worker.clone()).increment(1);
+            return Ok((0, permit));
+        }
         let ticket = Arc::new(Ticket {
             since,
             wake: Notify::new(),
@@ -396,6 +457,7 @@ impl UncQueue {
                             p,
                             Permit {
                                 owner: self.clone(),
+                                slot: None,
                                 worker,
                                 k,
                                 work,
